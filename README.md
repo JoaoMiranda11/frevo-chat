@@ -1,1 +1,61 @@
 # frevo-chat
+
+Um hotel social de voz: cada pessoa tem uma casa isométrica e leva a sua galera para lá (até 7 pessoas, só
+amigos ou quem recebeu convite). A voz é por aproximação, as conversas são efêmeras e acontecem em grupos
+pequenos. Dá para assistir vídeos juntos, jogar jogos simples e deixar recados no mural dos amigos, que ficam
+na casa deles. Espaços públicos podem existir, mas não são o foco agora.
+
+O coração do projeto é um layout minimalista e amigável, um motor leve e performático e uma proposta simples.
+Ele é sem fins lucrativos e também serve para praticar Kubernetes, Kafka, ArgoCD e Terraform.
+
+- Vocabulário do domínio: [GLOSSARY.md](GLOSSARY.md)
+- Decisões de arquitetura: [docs/adr/](docs/adr/)
+
+## Stack
+
+| Camada | Escolha | ADR |
+|---|---|---|
+| Backend | Microsserviços em Go, gRPC/Connect interno | [0001](docs/adr/0001-backend-em-go.md), [0002](docs/adr/0002-microsservicos-por-eventos-com-kafka.md) |
+| Autenticação | Google OAuth no `social`, JWT em cookie `HttpOnly` + `Secure` | [0011](docs/adr/0011-autenticacao-google-oauth-e-jwt.md) |
+| Tempo real | Casa como ator, WebSocket, Redis para escala e pub/sub | [0003](docs/adr/0003-casa-como-ator-com-dono.md) |
+| Voz e vídeo | LiveKit (SFU), assinaturas controladas pelo `room` | [0004](docs/adr/0004-voz-por-aproximacao-com-livekit.md) |
+| Chat e moderação | Chat efêmero em memória; moderação no mural + denúncias | [0005](docs/adr/0005-chat-efemero.md) |
+| Banco | Postgres (CloudNativePG), um schema por serviço, outbox | [0006](docs/adr/0006-postgres-schema-por-servico-e-outbox.md) |
+| Mídia | DO Spaces em produção, MinIO local (API S3) | [0007](docs/adr/0007-armazenamento-de-objetos-s3.md) |
+| Front | React + Vite + PixiJS; Tauri adiado | [0008](docs/adr/0008-front-web-primeiro.md) |
+| Infra | DigitalOcean, Terraform, ArgoCD (repo GitOps separado), GitHub Actions | [0009](docs/adr/0009-infra-gitops-na-digitalocean.md), [0010](docs/adr/0010-onde-ficam-os-manifests.md) |
+
+## Serviços iniciais
+
+| Serviço | Papel | Estado |
+|---|---|---|
+| `gateway` | Validação de JWT, REST público, encaminhamento WebSocket para a casa | sem estado |
+| `room` | Casa como ator (até 7 pessoas), WebSocket, grid, chat efêmero, assinaturas do LiveKit | com estado, sem banco |
+| `social` | Login Google OAuth, emissão de JWT, perfil (`@apelido`), amizades, convites, denúncias | Postgres |
+| `house` | Layout, móveis, mural (com moderação do dono) | Postgres |
+| `media` | URL pré-assinada de upload, miniaturas | armazenamento de objetos |
+| `notifier` | Consome eventos do Kafka e avisa quem está online via Redis pub/sub | sem estado |
+
+Começar com poucos e dividir quando doer.
+
+## Fatias
+
+1. **Núcleo**
+   - **1a. Jogo e login local**: `gateway`, `social` (login real com Google OAuth + tela de primeiro acesso,
+     Postgres local), `room` (1 instância) e `apps/web`, com avatares andando numa casa (até 7 pessoas, só
+     amigos ou convidados).
+   - **1b. Voz por aproximação**: LiveKit + TURN funcionando entre duas redes diferentes, com `room`
+     controlando assinaturas via `UpdateSubscriptions`.
+   - **1c. GitOps local**: k3d local com ArgoCD observando o repositório GitOps separado, exposto pelo túnel da
+     Cloudflare.
+2. **Mural, moderação e eventos**: `house`, `media`, `notifier`, Kafka (Strimzi, KRaft) com outbox e
+   consumidores idempotentes, Redis (pub/sub para `notifier` e diretório `casa -> pod`), denúncias e moderação
+   do mural.
+3. **Produção**: Terraform na DigitalOcean (DOKS, VPC, firewall, Spaces, DNS na Cloudflare) e CloudNativePG no
+   cluster com backup no Spaces.
+4. **Depois**: sessão de assistir, transmissão, jogos, app Tauri, espaços públicos.
+
+## Em aberto (detalhes de implementação)
+
+- Algoritmo de assinatura do JWT (EdDSA vs HS256) ([0011](docs/adr/0011-autenticacao-google-oauth-e-jwt.md)).
+- Forma de envio do token no handshake do WebSocket ([0011](docs/adr/0011-autenticacao-google-oauth-e-jwt.md)).
