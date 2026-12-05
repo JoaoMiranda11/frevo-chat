@@ -1,0 +1,12 @@
+# jsmd-board: liga este repo a um projeto do board. Criado por `jsmd-board instalar`.
+[projeto]
+chave  = "FREVO"
+nome   = "frevo-chat"
+espaco = "proprio"          # ou o slug do cliente
+
+[[todo]]
+arquivo = "TODO.md"
+
+[sync]
+gerar  = "ao_mudar"         # ao_mudar | manual
+commit = "junto"            # junto | sozinho
