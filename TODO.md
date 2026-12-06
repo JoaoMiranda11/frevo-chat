@@ -1,0 +1,17 @@
+<!-- gerado pelo jsmd-board (projeto FREVO): não edite à mão, a próxima geração apaga a edição.
+     Mude no board (hub, #/tarefas) e rode: jsmd-board gerar --repo . --escrever -->
+# TODO — frevo-chat
+
+Decisões e histórico que saíram daqui: [docs/historico-todo.md](docs/historico-todo.md)
+
+Hotel social de voz (visão e stack no [README.md](README.md), vocabulário no [GLOSSARY.md](GLOSSARY.md), decisões em
+[docs/adr/](docs/adr/)). Itens: `- [ ] P0–P3 descrição (AAAA-MM-DD)`.
+
+## Pendências novas
+
+- [ ] P0 Commitar o código da fatia 1a e dar push do `ccf6d5f` e do que vier (2026-12-02) (FREVO-2)
+- [ ] P1 Validar a fatia 1a (README): `make db-up`, `make test`, login Google real em `localhost:8080`, avatares andando numa casa (até 7) com dois navegadores. Não há evidência de execução (2026-12-02) (FREVO-3)
+- [ ] Estimativa de infra para 100 usuários na DO: cerca de US$ 65–75 por mês (3 nós DOKS pequenos, volumes de bloco e Spaces), dominada por Kafka, ArgoCD, CloudNativePG e LiveKit, que existem para estudo; um droplet de US$ 24 roda o produto. Números são estimativa, não medição; a tabela detalhada só está no chat (sessão 8c4d53aa, 2026-11-29) (FREVO-4)
+- [ ] P3 Monetização, se o usuário quiser rentabilizar (hoje "sem fins lucrativos" no README): apoiador de R$ 5–10 com vantagens só cosméticas, venda direta de móveis e visuais (sem loot box: ECA Digital, Lei 15.211/2025, proíbe em jogos acessíveis a menores), doação recorrente com meta pública; pagamento por Pix e cartão com checkout hospedado e webhook. Decidir antes de qualquer trabalho (sessão 8c4d53aa, 2026-11-29) (FREVO-5)
+- [ ] P3 A senha do Postgres local e do `.env.example` são valores de desenvolvimento; confirmar que o `.env` real continua fora do git ao commitar (`.gitignore` já cobre `.env` e `.env.local`) (2026-12-02) (FREVO-6)
+- [ ] P3 Registro de portas: `GATEWAY_ADDR`, `SOCIAL_ADDR`, `ROOM_ADDR` (8080 a 8082), Postgres 5432 e vite 5173 estão no `../../jsmd/jsmd-ops/services/registry.toml`; o `apps/web/vite.config.ts` mudou em 2026-11-29 (mudança de porta sem commit, item P3 do jsmd-ops) (2026-12-02) (FREVO-7)
