@@ -1,7 +1,8 @@
+use axum::extract::Path;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use frevo_auth::{
     clear_session_cookie, issue_token, random_url_token, session_cookie,
@@ -46,6 +47,12 @@ pub fn router(store: Store, cfg: Config) -> Router {
         .route("/auth/logout", post(logout))
         .route("/api/me", get(me))
         .route("/api/onboarding", post(onboarding))
+        .route("/api/friends", get(list_friends).post(request_friend))
+        .route("/api/friends/{handle}/accept", post(accept_friend))
+        .route("/api/friends/{handle}/decline", post(decline_friend))
+        .route("/api/invites", get(list_invites).post(create_invite))
+        .route("/api/invites/{handle}", delete(revoke_invite))
+        .route("/api/houses/{handle}/access", get(my_house_access))
         .route("/internal/house-access", get(house_access))
         .with_state(state)
 }
@@ -224,6 +231,135 @@ async fn onboarding(
     (StatusCode::OK, headers, axum::Json(payload)).into_response()
 }
 
+async fn list_friends(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(claims) = authenticate(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "não autenticado");
+    };
+    match state.store.list_friends(&claims.uid).await {
+        Ok(lists) => axum::Json(lists).into_response(),
+        Err(err) => store_error(err),
+    }
+}
+
+async fn request_friend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(claims) = authenticate(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "não autenticado");
+    };
+    let Ok(body) = serde_json::from_slice::<HandleBody>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "json inválido");
+    };
+    match state.store.request_friend(&claims.uid, &body.handle).await {
+        Ok(()) => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        Err(err) => store_error(err),
+    }
+}
+
+async fn accept_friend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+) -> Response {
+    let Some(claims) = authenticate(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "não autenticado");
+    };
+    match state.store.accept_friend(&claims.uid, &handle).await {
+        Ok(()) => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        Err(err) => store_error(err),
+    }
+}
+
+async fn decline_friend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+) -> Response {
+    let Some(claims) = authenticate(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "não autenticado");
+    };
+    match state.store.decline_friend(&claims.uid, &handle).await {
+        Ok(()) => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        Err(err) => store_error(err),
+    }
+}
+
+async fn list_invites(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(claims) = authenticate(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "não autenticado");
+    };
+    match state.store.list_invites(&claims.uid).await {
+        Ok(lists) => axum::Json(lists).into_response(),
+        Err(err) => store_error(err),
+    }
+}
+
+async fn create_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(claims) = authenticate(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "não autenticado");
+    };
+    let Ok(body) = serde_json::from_slice::<InviteBody>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "json inválido");
+    };
+    let hours = body.expires_in_hours.unwrap_or(24);
+    match state
+        .store
+        .create_invite(&claims.uid, &body.handle, hours)
+        .await
+    {
+        Ok(()) => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        Err(err) => store_error(err),
+    }
+}
+
+async fn revoke_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+) -> Response {
+    let Some(claims) = authenticate(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "não autenticado");
+    };
+    match state.store.revoke_invite(&claims.uid, &handle).await {
+        Ok(()) => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        Err(err) => store_error(err),
+    }
+}
+
+async fn my_house_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+) -> Response {
+    let Some(claims) = authenticate(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "não autenticado");
+    };
+    match state.store.check_house_access(&claims.uid, &handle).await {
+        Ok(access) => axum::Json(access).into_response(),
+        Err(err) => store_error(err),
+    }
+}
+
+fn store_error(err: StoreError) -> Response {
+    let (status, message) = match err {
+        StoreError::NotFound => (StatusCode::NOT_FOUND, "não encontrado"),
+        StoreError::HandleTaken => (StatusCode::CONFLICT, "apelido já está em uso"),
+        StoreError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+        StoreError::Conflict(message) => (StatusCode::CONFLICT, message),
+        StoreError::Db(err) => {
+            tracing::error!("social: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "erro interno")
+        }
+    };
+    json_error(status, message)
+}
+
 async fn house_access(State(state): State<AppState>, Query(q): Query<AccessQuery>) -> Response {
     if q.user_id.is_empty() || q.house_handle.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "parâmetros obrigatórios");
@@ -345,6 +481,19 @@ struct CallbackQuery {
     code: String,
     #[serde(default)]
     state: String,
+}
+
+#[derive(Deserialize)]
+struct HandleBody {
+    #[serde(default)]
+    handle: String,
+}
+
+#[derive(Deserialize)]
+struct InviteBody {
+    #[serde(default)]
+    handle: String,
+    expires_in_hours: Option<i64>,
 }
 
 #[derive(Deserialize)]

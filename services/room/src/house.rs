@@ -542,4 +542,127 @@ mod tests {
         }
         house.stop();
     }
+
+    fn person(id: &str, handle: &str) -> Avatar {
+        Avatar {
+            user_id: id.into(),
+            handle: handle.into(),
+            display_name: handle.into(),
+            avatar_url: String::new(),
+            x: 0,
+            y: 0,
+        }
+    }
+
+    async fn take<F>(rx: &mut mpsc::Receiver<Event>, pred: F) -> Event
+    where
+        F: Fn(&Event) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let ev = rx.recv().await.expect("canal da casa fechou");
+                if pred(&ev) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("timeout esperando evento da casa")
+    }
+
+    #[tokio::test]
+    async fn two_people_share_the_house_and_rejoin_is_one_slot() {
+        let house = House::spawn("ana".into(), Duration::from_millis(10), |_| {});
+        let (tx_a, mut rx_a) = mpsc::channel(64);
+        let gen_a = house.join(person("a", "ana"), tx_a).await.unwrap();
+        let Event::Snapshot { avatars, .. } =
+            take(&mut rx_a, |ev| matches!(ev, Event::Snapshot { .. })).await
+        else {
+            panic!("snapshot da ana");
+        };
+        assert_eq!(avatars.len(), 1);
+
+        let (tx_b, mut rx_b) = mpsc::channel(64);
+        let gen_b = house.join(person("b", "bia"), tx_b).await.unwrap();
+        let Event::Snapshot { avatars, .. } =
+            take(&mut rx_b, |ev| matches!(ev, Event::Snapshot { .. })).await
+        else {
+            panic!("snapshot da bia");
+        };
+        assert_eq!(avatars.len(), 2);
+        assert!(avatars.iter().any(|avatar| avatar.user_id == "a"));
+        assert!(avatars.iter().any(|avatar| avatar.user_id == "b"));
+
+        let Event::AvatarJoined { avatar } =
+            take(&mut rx_a, |ev| matches!(ev, Event::AvatarJoined { .. })).await
+        else {
+            panic!("ana deveria ver a bia entrar");
+        };
+        assert_eq!(avatar.user_id, "b");
+
+        let (tx_b2, mut rx_b2) = mpsc::channel(64);
+        let gen_b2 = house.join(person("b", "bia"), tx_b2).await.unwrap();
+        assert!(gen_b2 > gen_b);
+        let Event::Snapshot { avatars, .. } =
+            take(&mut rx_b2, |ev| matches!(ev, Event::Snapshot { .. })).await
+        else {
+            panic!("snapshot da bia ao reconectar");
+        };
+        assert_eq!(avatars.len(), 2, "reconectar não pode ocupar duas vagas");
+        assert_eq!(
+            avatars
+                .iter()
+                .filter(|avatar| avatar.user_id == "b")
+                .count(),
+            1
+        );
+
+        house.leave("b", gen_b).await;
+        while let Ok(ev) = rx_a.try_recv() {
+            if let Event::AvatarLeft { user_id } = ev {
+                assert_ne!(user_id, "b", "leave antigo derrubou a sessão nova");
+            }
+        }
+
+        house.leave("b", gen_b2).await;
+        let Event::AvatarLeft { user_id } =
+            take(&mut rx_a, |ev| matches!(ev, Event::AvatarLeft { .. })).await
+        else {
+            panic!("ana deveria ver a bia sair");
+        };
+        assert_eq!(user_id, "b");
+
+        let (tx_c, mut rx_c) = mpsc::channel(8);
+        let gen_c = house.join(person("c", "caio"), tx_c).await.unwrap();
+        let Event::Snapshot { avatars, .. } =
+            take(&mut rx_c, |ev| matches!(ev, Event::Snapshot { .. })).await
+        else {
+            panic!("snapshot do caio");
+        };
+        assert!(avatars.iter().any(|avatar| avatar.user_id == "a"));
+        assert!(!avatars.iter().any(|avatar| avatar.user_id == "b"));
+        house.leave("c", gen_c).await;
+
+        for i in 0..6 {
+            let (tx, _rx) = mpsc::channel(4);
+            house
+                .join(person(&format!("d{i}"), &format!("d{i}")), tx)
+                .await
+                .unwrap();
+        }
+        let (tx_extra, _rx_extra) = mpsc::channel(4);
+        let err = house
+            .join(person("extra", "extra"), tx_extra)
+            .await
+            .unwrap_err();
+        assert_eq!(err, JoinError::Full);
+
+        house.leave("a", gen_a).await;
+        let (tx_extra, _rx_extra) = mpsc::channel(4);
+        house
+            .join(person("extra", "extra"), tx_extra)
+            .await
+            .unwrap();
+        house.stop();
+    }
 }

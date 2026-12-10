@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Avatar, HouseCanvas } from './game/HouseCanvas';
+import { PeoplePanel } from './PeoplePanel';
 
 interface User {
   id: string;
@@ -32,6 +33,7 @@ export function App() {
   const [avatars, setAvatars] = useState<Avatar[]>([]);
   const [chatLog, setChatLog] = useState<ChatItem[]>([]);
   const [chatText, setChatText] = useState('');
+  const [houseError, setHouseError] = useState('');
   const [wsStatus, setWsStatus] = useState<'conectando' | 'conectado' | 'desconectado'>('desconectado');
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -61,9 +63,19 @@ export function App() {
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/houses/${encodeURIComponent(houseHandle)}`);
     wsRef.current = ws;
     setWsStatus('conectando');
+    let opened = false;
+    let cancelled = false;
 
-    ws.onopen = () => setWsStatus('conectado');
-    ws.onclose = () => setWsStatus('desconectado');
+    ws.onopen = () => {
+      opened = true;
+      setWsStatus('conectado');
+    };
+    ws.onclose = () => {
+      setWsStatus('desconectado');
+      if (!cancelled && !opened) {
+        setHouseError((prev) => prev || 'não foi possível entrar nesta casa');
+      }
+    };
     ws.onmessage = (e) => {
       const ev = JSON.parse(e.data);
       switch (ev.type) {
@@ -85,14 +97,43 @@ export function App() {
         case 'chat':
           setChatLog((prev) => [...prev.slice(-30), ev]);
           break;
+        case 'error':
+          setHouseError(ev.message || 'não foi possível entrar nesta casa');
+          break;
       }
     };
 
     return () => {
+      cancelled = true;
       ws.close();
       wsRef.current = null;
     };
   }, [user, needsOnboarding, houseHandle]);
+
+  async function enterHouse(handle: string) {
+    const normalized = handle.trim().toLowerCase();
+    if (!normalized) return;
+    setHouseError('');
+    const res = await fetch(`/api/houses/${encodeURIComponent(normalized)}/access`, {
+      credentials: 'include',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setHouseError(data.error ?? 'não foi possível abrir a casa');
+      return;
+    }
+    if (!data.allowed) {
+      setHouseError(data.reason || 'apenas amigos ou convidados podem entrar nesta casa');
+      return;
+    }
+    setHouseHandle(normalized);
+  }
+
+  function goHome() {
+    if (!user?.handle) return;
+    setHouseError('');
+    setHouseHandle(user.handle);
+  }
 
   async function submitOnboarding(e: FormEvent) {
     e.preventDefault();
@@ -196,6 +237,11 @@ export function App() {
           </span>
         </div>
         <div className="topbar-group">
+          {houseHandle !== user.handle && (
+            <button className="btn btn-ghost" onClick={goHome}>
+              Minha casa
+            </button>
+          )}
           <span style={{ fontSize: '0.9rem' }}>@{user.handle}</span>
           <button className="btn btn-ghost" onClick={logout}>
             Sair
@@ -204,6 +250,7 @@ export function App() {
       </header>
 
       <div className="stage-wrap">
+        {houseError && <div className="house-banner">{houseError}</div>}
         <HouseCanvas
           width={gridSize.width}
           height={gridSize.height}
@@ -237,6 +284,7 @@ export function App() {
           </form>
         </div>
       </div>
+      <PeoplePanel onEnter={enterHouse} />
     </div>
   );
 }
