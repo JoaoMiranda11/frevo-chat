@@ -2,11 +2,14 @@
 .env
 .env.local
 
-# Go
+# Go (branch manual)
 /bin/
 *.exe
 *.test
 *.out
+
+# Rust
+/target/
 
 # Node / Web
 apps/web/node_modules/

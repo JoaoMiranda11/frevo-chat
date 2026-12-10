@@ -11,11 +11,16 @@ Ele é sem fins lucrativos e também serve para praticar Kubernetes, Kafka, Argo
 - Vocabulário do domínio: [GLOSSARY.md](GLOSSARY.md)
 - Decisões de arquitetura: [docs/adr/](docs/adr/)
 
+## Branches
+
+- `main`: o produto. Backend em Rust e front em React, no desenho desta spec.
+- `manual`: sandbox em Go do mesmo esqueleto. O trabalho ali é feito à mão e não segue a linha do produto.
+
 ## Stack
 
 | Camada | Escolha | ADR |
 |---|---|---|
-| Backend | Microsserviços em Go, gRPC/Connect interno | [0001](docs/adr/0001-backend-em-go.md), [0002](docs/adr/0002-microsservicos-por-eventos-com-kafka.md) |
+| Backend | Microsserviços em Rust (Tokio, Axum). gRPC/Connect interno quando os serviços se falarem de verdade | [0012](docs/adr/0012-backend-em-rust-na-main.md), [0002](docs/adr/0002-microsservicos-por-eventos-com-kafka.md) |
 | Autenticação | Google OAuth no `social`, JWT em cookie `HttpOnly` + `Secure` | [0011](docs/adr/0011-autenticacao-google-oauth-e-jwt.md) |
 | Tempo real | Casa como ator, WebSocket, Redis para escala e pub/sub | [0003](docs/adr/0003-casa-como-ator-com-dono.md) |
 | Voz e vídeo | LiveKit (SFU), assinaturas controladas pelo `room` | [0004](docs/adr/0004-voz-por-aproximacao-com-livekit.md) |

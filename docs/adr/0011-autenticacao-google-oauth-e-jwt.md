@@ -4,8 +4,9 @@ status: accepted
 
 # Autenticação com Google OAuth e JWT
 
-A entrada no `frevo-chat` é feita exclusivamente via **Google OAuth**, implementado diretamente em Go no
-serviço `social`, desde a fatia 1a. Não há senha própria nem vinculação de múltiplos provedores.
+A entrada no `frevo-chat` é feita exclusivamente via **Google OAuth**, no serviço `social`, desde a fatia 1a.
+Na `main` isso é Rust ([0012](0012-backend-em-rust-na-main.md)); na branch `manual`, Go. Não há senha própria
+nem vinculação de múltiplos provedores.
 
 No primeiro login, a pessoa passa por uma tela inicial para escolher um apelido único (`@handle`); nome e foto
 do Google servem apenas como sugestão.
