@@ -16,7 +16,9 @@ do Google servem apenas como sugestão.
 - O serviço `social` emite e renova os JWTs; o `gateway` apenas valida a assinatura.
 - Os tokens são trafegados em cookies `HttpOnly` e `Secure` (HTTPS).
 
+A fronteira de confiança entre o `gateway` e o `room` no handshake do WebSocket está na
+[0013](0013-fronteira-de-confianca-gateway-room.md).
+
 ## Em aberto (detalhes de implementação)
 
 - Algoritmo de assinatura do JWT (EdDSA/JWKS vs HS256).
-- Forma de autenticação no handshake do WebSocket da casa.

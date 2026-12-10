@@ -22,7 +22,7 @@ Ele é sem fins lucrativos e também serve para praticar Kubernetes, Kafka, Argo
 |---|---|---|
 | Backend | Microsserviços em Rust (Tokio, Axum). gRPC/Connect interno quando os serviços se falarem de verdade | [0012](docs/adr/0012-backend-em-rust-na-main.md), [0002](docs/adr/0002-microsservicos-por-eventos-com-kafka.md) |
 | Autenticação | Google OAuth no `social`, JWT em cookie `HttpOnly` + `Secure` | [0011](docs/adr/0011-autenticacao-google-oauth-e-jwt.md) |
-| Tempo real | Casa como ator, WebSocket, Redis para escala e pub/sub | [0003](docs/adr/0003-casa-como-ator-com-dono.md) |
+| Tempo real | Casa como ator, WebSocket, Redis para escala e pub/sub | [0003](docs/adr/0003-casa-como-ator-com-dono.md), [0013](docs/adr/0013-fronteira-de-confianca-gateway-room.md) |
 | Voz e vídeo | LiveKit (SFU), assinaturas controladas pelo `room` | [0004](docs/adr/0004-voz-por-aproximacao-com-livekit.md) |
 | Chat e moderação | Chat efêmero em memória; moderação no mural + denúncias | [0005](docs/adr/0005-chat-efemero.md) |
 | Banco | Postgres (CloudNativePG), um schema por serviço, outbox | [0006](docs/adr/0006-postgres-schema-por-servico-e-outbox.md) |
@@ -63,4 +63,3 @@ Começar com poucos e dividir quando doer.
 ## Em aberto (detalhes de implementação)
 
 - Algoritmo de assinatura do JWT (EdDSA vs HS256) ([0011](docs/adr/0011-autenticacao-google-oauth-e-jwt.md)).
-- Forma de envio do token no handshake do WebSocket ([0011](docs/adr/0011-autenticacao-google-oauth-e-jwt.md)).
