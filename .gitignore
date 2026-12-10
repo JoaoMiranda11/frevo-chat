@@ -1,0 +1,19 @@
+# Ambiente
+.env
+.env.local
+
+# Go
+/bin/
+*.exe
+*.test
+*.out
+
+# Node / Web
+apps/web/node_modules/
+apps/web/dist/
+apps/web/.vite/
+*.tsbuildinfo
+
+# Logs / OS
+*.log
+.DS_Store

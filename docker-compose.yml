@@ -1,0 +1,21 @@
+name: frevo-chat
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: frevo
+      POSTGRES_PASSWORD: frevo
+      POSTGRES_DB: frevo
+    ports:
+      - "127.0.0.1:5432:5432" # só a máquina; o Postgres não fica exposto à rede local
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U frevo -d frevo"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

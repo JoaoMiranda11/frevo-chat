@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package frevo.room.v1;
+
+option go_package = "frevo-chat/gen/go/frevo/room/v1;roomv1";
+
+// Mensagens enviadas pelo cliente para o ator da casa.
+message ClientMessage {
+  oneof payload {
+    MoveRequest move = 1;
+    ChatSend chat = 2;
+  }
+}
+
+message MoveRequest {
+  int32 x = 1;
+  int32 y = 2;
+}
+
+message ChatSend {
+  string text = 1;
+}
+
+// Mensagens enviadas pelo ator da casa para os clientes conectados.
+message ServerMessage {
+  oneof payload {
+    HouseSnapshot snapshot = 1;
+    AvatarJoined avatar_joined = 2;
+    AvatarLeft avatar_left = 3;
+    AvatarMoved avatar_moved = 4;
+    ChatMessage chat = 5;
+    HouseError error = 6;
+  }
+}
+
+message Avatar {
+  string user_id = 1;
+  string handle = 2;
+  string display_name = 3;
+  string avatar_url = 4;
+  int32 x = 5;
+  int32 y = 6;
+}
+
+message HouseSnapshot {
+  string house_handle = 1;
+  int32 width = 2;
+  int32 height = 3;
+  int32 max_galera = 4;
+  repeated Avatar avatars = 5;
+}
+
+message AvatarJoined {
+  Avatar avatar = 1;
+}
+
+message AvatarLeft {
+  string user_id = 1;
+}
+
+message AvatarMoved {
+  string user_id = 1;
+  int32 x = 2;
+  int32 y = 3;
+}
+
+message ChatMessage {
+  string user_id = 1;
+  string handle = 2;
+  string text = 3;
+  int64 sent_at_unix_ms = 4;
+}
+
+message HouseError {
+  string code = 1;
+  string message = 2;
+}
