@@ -29,6 +29,8 @@ services:
       dockerfile: Dockerfile.rust
     command: frevo-social
     environment:
+      APP_ENV: dev
+      COOKIE_SECURE: "false"
       # Escuta HTTP apenas na interface compartilhada com o gateway.
       SOCIAL_ADDR: social-http:8081
       DATABASE_URL: postgres://frevo:frevo@postgres:5432/frevo?sslmode=disable
@@ -53,6 +55,7 @@ services:
     pull_policy: never
     command: frevo-room
     environment:
+      APP_ENV: dev
       ROOM_ADDR: 0.0.0.0:8082
     networks: [room-backend]
     healthcheck:
@@ -64,6 +67,7 @@ services:
     pull_policy: never
     command: frevo-gateway
     environment:
+      APP_ENV: dev
       GATEWAY_ADDR: 0.0.0.0:8787
       SOCIAL_URL: http://social-http:8081
       ROOM_URL: http://room:8082

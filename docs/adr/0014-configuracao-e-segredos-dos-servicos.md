@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Configuração e segredos dos serviços
@@ -9,7 +9,7 @@ sobem calados. Esta ADR fixa como a configuração deve se comportar entre dev e
 
 ## Contexto
 
-Hoje cada serviço lê a configuração de variáveis de ambiente com fallback embutido:
+Antes desta decisão, cada serviço lia a configuração de variáveis de ambiente com fallback embutido:
 
 - `JWT_SECRET` tem default `"troque-este-segredo-em-producao"` no `social` e no `gateway`. Os dois precisam do
   mesmo valor porque o `social` assina o JWT e o `gateway` valida. Esse default está no código e no
@@ -17,7 +17,7 @@ Hoje cada serviço lê a configuração de variáveis de ambiente com fallback e
 - `COOKIE_SECURE` tem default `false` (cookie de sessão sem o atributo `Secure`).
 - `DATABASE_URL`, `GOOGLE_CLIENT_ID/SECRET` etc. também têm fallback ou ficam vazios.
 
-Nada impede um serviço de subir em produção com o segredo placeholder e o cookie sem `Secure`. Como o default do
+Nada impedia um serviço de subir em produção com o segredo placeholder e o cookie sem `Secure`. Como o default do
 JWT é público (está no git), qualquer um que o use consegue forjar um cookie de sessão de qualquer usuário.
 
 ## Decisão
@@ -27,20 +27,22 @@ ausência ou o uso de um placeholder **impede a inicialização** em vez de degr
 
 Regras:
 
-- Há um modo explícito de ambiente (ex.: `APP_ENV=dev|prod`, a definir o nome). Fora de `dev`:
-  - `JWT_SECRET` ausente, igual ao placeholder, ou abaixo de um tamanho mínimo → o serviço falha no boot com erro
-    claro.
-  - `COOKIE_SECURE` deve ser `true`; se vier `false` em produção, falha no boot.
-  - `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` vazios → falha no boot (hoje o `social` só devolve 503 no login).
-- Em `dev`, os defaults atuais continuam valendo, para não atritar o fluxo local.
-- O `JWT_SECRET` é o mesmo segredo compartilhado entre `social` e `gateway`; em produção vem de um Secret do
-  Kubernetes, nunca do `.env` versionado.
+- Todo serviço exige `APP_ENV=dev` ou `APP_ENV=prod`. Se a variável estiver ausente ou tiver outro valor, o
+  serviço falha no boot.
+- Só em `dev` valem os defaults locais. O `social` pode subir sem as credenciais do Google e devolve 503 no
+  login enquanto estiverem ausentes.
+- Em `prod`, cada serviço exige seus endereços e URLs de configuração. O `social` também exige
+  `DATABASE_URL` e as duas credenciais do Google preenchidas.
+- O `social` aceita apenas os valores literais `true` e `false` para `COOKIE_SECURE`. Em `dev`, a ausência
+  equivale a `false`. Em `prod`, a variável é obrigatória e deve valer `true`.
+- Em `prod`, `social` e `gateway` exigem o mesmo `JWT_SECRET`, com pelo menos 32 bytes. Os placeholders
+  `troque-este-segredo-em-producao` e `frevo-local-dev` são rejeitados. Em produção o segredo vem de um Secret
+  do Kubernetes.
+- Cada serviço valida a configuração antes de se conectar ao Postgres ou abrir o socket de escuta. Em caso
+  de erro, o processo sai com código diferente de zero e informa a variável sem imprimir seu valor.
 
 ## Consequências
 
-- Um deploy que esqueça de setar segredo ou `COOKIE_SECURE` não sobe inseguro: ele não sobe. Falha cedo e visível.
-- Custa uma função de validação de config na inicialização de cada serviço e a escolha do nome/semântica de
-  `APP_ENV`.
-- O `.env.example` continua com os valores de dev, agora claramente marcados como só-dev.
-- Enquanto esta ADR estiver `proposed`, a validação ainda não foi implementada; o item correspondente está no
-  board (projeto FREVO).
+- Um deploy sem as variáveis obrigatórias falha no boot e identifica a variável a corrigir.
+- O `social` carrega `WEB_ORIGIN` como cabeçalho HTTP antes de atender o callback do Google.
+- O Docker Compose, o `.env.example` e os alvos locais do Makefile usam explicitamente o modo `dev`.

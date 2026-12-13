@@ -1,6 +1,6 @@
 use axum::extract::Path;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
@@ -21,7 +21,7 @@ pub struct Config {
     pub google_redirect_url: String,
     pub jwt_secret: Vec<u8>,
     pub cookie_secure: bool,
-    pub web_origin: String,
+    pub web_origin: HeaderValue,
 }
 
 #[derive(Clone)]
@@ -156,7 +156,7 @@ async fn google_callback(
             state.cfg.cookie_secure,
         )),
     );
-    out.insert(header::LOCATION, header_value(&state.cfg.web_origin));
+    out.insert(header::LOCATION, state.cfg.web_origin.clone());
     (StatusCode::FOUND, out).into_response()
 }
 
