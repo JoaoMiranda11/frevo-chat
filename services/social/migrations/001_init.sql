@@ -29,6 +29,8 @@ BEGIN
     END IF;
 
     -- Impede novas linhas inválidas entre a limpeza e a criação das restrições.
+    -- Se a tabela estiver ocupada, o boot falha rápido em vez de travar as leituras na fila do lock.
+    SET LOCAL lock_timeout = '5s';
     LOCK TABLE social.friendships IN ACCESS EXCLUSIVE MODE;
 
     IF to_regclass('social.friendships_pair_unique') IS NULL THEN
