@@ -14,6 +14,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks: [database]
+    cap_drop: [NET_RAW] # sem pacotes crus na rede que divide com o social
     healthcheck: &healthcheck
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "frevo", "-d", "frevo"]
       interval: 5s

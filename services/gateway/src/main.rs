@@ -126,7 +126,11 @@ fn public_social_url(base: &str, path_and_query: &str) -> Option<reqwest::Url> {
     let base = reqwest::Url::parse(base).ok()?;
     let url = base.join(path_and_query).ok()?;
     let path = url.path();
-    if url.origin() != base.origin() || !(path.starts_with("/api/") || path.starts_with("/auth/")) {
+    if url.origin() != base.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(path.starts_with("/api/") || path.starts_with("/auth/"))
+    {
         return None;
     }
 
@@ -343,6 +347,8 @@ mod tests {
     struct AccessQuery {
         #[serde(default)]
         house_handle: String,
+        #[serde(default)]
+        user_id: String,
     }
 
     async fn serve(app: Router) -> String {
@@ -379,6 +385,7 @@ mod tests {
             "/api",
             "/apiv2/me",
             "//other:8081/api/me",
+            "//user:pass@social:8081/api/me",
             "https://social:8081/api/me",
             "http://social:8082/api/me",
         ] {
@@ -469,7 +476,7 @@ mod tests {
         let social = Router::new().route(
             "/internal/house-access",
             get(|Query(q): Query<AccessQuery>| async move {
-                let allowed = q.house_handle == "amigo";
+                let allowed = q.user_id == "u-bia" && q.house_handle == "amigo";
                 axum::Json(serde_json::json!({
                     "allowed": allowed,
                     "is_owner": false,
