@@ -1,6 +1,7 @@
 # Ambiente
 .env
 .env.local
+.gestor-session
 
 # Go (branch manual)
 /bin/
