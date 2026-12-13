@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { Avatar, HouseCanvas } from './game/HouseCanvas';
+import { HouseCanvas } from './game/HouseCanvas';
 import { PeoplePanel } from './PeoplePanel';
+import { applyServerEvent, emptyHouseState, parseServerEvent } from './wsProtocol';
 
 interface User {
   id: string;
@@ -8,13 +9,6 @@ interface User {
   handle: string;
   display_name: string;
   avatar_url: string;
-}
-
-interface ChatItem {
-  user_id: string;
-  handle: string;
-  text: string;
-  sent_at_unix_ms: number;
 }
 
 export function App() {
@@ -29,11 +23,10 @@ export function App() {
 
   // Casa
   const [houseHandle, setHouseHandle] = useState('');
-  const [gridSize, setGridSize] = useState({ width: 12, height: 12 });
-  const [avatars, setAvatars] = useState<Avatar[]>([]);
-  const [chatLog, setChatLog] = useState<ChatItem[]>([]);
+  const [house, setHouse] = useState(emptyHouseState);
+  const [attempt, setAttempt] = useState(0);
   const [chatText, setChatText] = useState('');
-  const [houseError, setHouseError] = useState('');
+  const [localError, setLocalError] = useState('');
   const [wsStatus, setWsStatus] = useState<'conectando' | 'conectado' | 'desconectado'>('desconectado');
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -63,76 +56,73 @@ export function App() {
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/houses/${encodeURIComponent(houseHandle)}`);
     wsRef.current = ws;
     setWsStatus('conectando');
-    let opened = false;
-    let cancelled = false;
+    let superseded = false;
+    let gotSnapshot = false;
 
-    ws.onopen = () => {
-      opened = true;
-      setWsStatus('conectado');
-    };
     ws.onclose = () => {
+      if (superseded) return;
       setWsStatus('desconectado');
-      if (!cancelled && !opened) {
-        setHouseError((prev) => prev || 'não foi possível entrar nesta casa');
-      }
+      setHouse((prev) =>
+        prev.error
+          ? prev
+          : {
+              ...prev,
+              error: {
+                code: 'disconnected',
+                message: gotSnapshot ? 'conexão com a casa perdida' : 'não foi possível entrar nesta casa',
+              },
+            },
+      );
     };
     ws.onmessage = (e) => {
-      const ev = JSON.parse(e.data);
-      switch (ev.type) {
-        case 'snapshot':
-          setGridSize({ width: ev.width, height: ev.height });
-          setAvatars(ev.avatars ?? []);
-          break;
-        case 'avatar_joined':
-          setAvatars((prev) => [...prev.filter((a) => a.user_id !== ev.avatar.user_id), ev.avatar]);
-          break;
-        case 'avatar_left':
-          setAvatars((prev) => prev.filter((a) => a.user_id !== ev.user_id));
-          break;
-        case 'avatar_moved':
-          setAvatars((prev) =>
-            prev.map((a) => (a.user_id === ev.user_id ? { ...a, x: ev.x, y: ev.y } : a)),
-          );
-          break;
-        case 'chat':
-          setChatLog((prev) => [...prev.slice(-30), ev]);
-          break;
-        case 'error':
-          setHouseError(ev.message || 'não foi possível entrar nesta casa');
-          break;
+      if (superseded) return;
+      const ev = parseServerEvent(e.data);
+      if (!ev) return;
+      if (ev.type === 'snapshot') {
+        gotSnapshot = true;
+        setWsStatus('conectado');
       }
+      setHouse((prev) => applyServerEvent(prev, ev));
     };
 
     return () => {
-      cancelled = true;
+      superseded = true;
       ws.close();
-      wsRef.current = null;
+      if (wsRef.current === ws) wsRef.current = null;
     };
-  }, [user, needsOnboarding, houseHandle]);
+  }, [user, needsOnboarding, houseHandle, attempt]);
+
+  // Starts a fresh connection attempt, clearing every piece of house state in the same transition.
+  function openHouse(handle: string) {
+    setLocalError('');
+    setHouse(emptyHouseState());
+    setHouseHandle(handle);
+    setAttempt((n) => n + 1);
+  }
 
   async function enterHouse(handle: string) {
     const normalized = handle.trim().toLowerCase();
     if (!normalized) return;
-    setHouseError('');
+    setLocalError('');
     const res = await fetch(`/api/houses/${encodeURIComponent(normalized)}/access`, {
       credentials: 'include',
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      setHouseError(data.error ?? 'não foi possível abrir a casa');
+      setLocalError(data.error ?? 'não foi possível abrir a casa');
       return;
     }
     if (!data.allowed) {
-      setHouseError(data.reason || 'apenas amigos ou convidados podem entrar nesta casa');
+      setLocalError(data.reason || 'apenas amigos ou convidados podem entrar nesta casa');
       return;
     }
-    setHouseHandle(normalized);
+    if (normalized === houseHandle && wsStatus !== 'desconectado') return;
+    openHouse(normalized);
   }
 
   function goHome() {
     if (!user?.handle) return;
-    setHouseError('');
-    setHouseHandle(user.handle);
+    openHouse(user.handle);
   }
 
   async function submitOnboarding(e: FormEvent) {
@@ -151,14 +141,15 @@ export function App() {
     }
     setUser(data.user);
     setNeedsOnboarding(false);
-    setHouseHandle(data.user.handle);
+    openHouse(data.user.handle);
   }
 
   async function logout() {
     await fetch('/auth/logout', { method: 'POST', credentials: 'include' });
     setUser(null);
-    setAvatars([]);
-    setChatLog([]);
+    setHouse(emptyHouseState());
+    setLocalError('');
+    setHouseHandle('');
   }
 
   function sendMove(x: number, y: number) {
@@ -174,6 +165,8 @@ export function App() {
     wsRef.current.send(JSON.stringify({ type: 'chat', text }));
     setChatText('');
   }
+
+  const houseError = localError || house.error?.message || '';
 
   if (loading) {
     return (
@@ -233,7 +226,7 @@ export function App() {
           <strong>frevo-chat</strong>
           <span>· Casa de @{houseHandle}</span>
           <span style={{ color: '#8f9bb3', fontSize: '0.85rem' }}>
-            ({avatars.length}/7 · {wsStatus})
+            ({house.avatars.length}/{house.capacity} · {wsStatus})
           </span>
         </div>
         <div className="topbar-group">
@@ -250,21 +243,30 @@ export function App() {
       </header>
 
       <div className="stage-wrap">
-        {houseError && <div className="house-banner">{houseError}</div>}
+        {houseError && (
+          <div className="house-banner">
+            {houseError}
+            {wsStatus === 'desconectado' && (
+              <button className="btn btn-small" type="button" onClick={() => openHouse(houseHandle)}>
+                Tentar de novo
+              </button>
+            )}
+          </div>
+        )}
         <HouseCanvas
-          width={gridSize.width}
-          height={gridSize.height}
-          avatars={avatars}
+          width={house.width}
+          height={house.height}
+          avatars={house.avatars}
           myUserId={user.id}
           onTileClick={sendMove}
         />
 
         <div className="chat-panel">
           <div className="chat-log">
-            {chatLog.length === 0 ? (
+            {house.chatLog.length === 0 ? (
               <span style={{ color: '#7f899d' }}>Clique no chão para andar. Chat efêmero da casa:</span>
             ) : (
-              chatLog.map((m, i) => (
+              house.chatLog.map((m, i) => (
                 <div key={`${m.sent_at_unix_ms}-${i}`}>
                   <strong>@{m.handle}:</strong> {m.text}
                 </div>

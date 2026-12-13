@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, useEffect, useState } from 'react';
+import { FormEvent, ReactNode, useEffect, useRef, useState } from 'react';
 
 interface Person {
   handle: string;
@@ -34,22 +34,50 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
   const [inviteHours, setInviteHours] = useState('24');
   const [visitHandle, setVisitHandle] = useState('');
   const [error, setError] = useState('');
+  const [friendsError, setFriendsError] = useState('');
+  const [invitesError, setInvitesError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const reloadSeq = useRef(0);
+
+  async function loadList<T>(url: string, label: string): Promise<{ data?: T; error: string }> {
+    try {
+      const res = await fetch(url, { credentials: 'include' });
+      if (!res.ok) return { error: `não foi possível carregar ${label}` };
+      return { data: (await res.json()) as T, error: '' };
+    } catch {
+      return { error: `não foi possível carregar ${label}` };
+    }
+  }
 
   async function reload() {
-    const [friendsRes, invitesRes] = await Promise.all([
-      fetch('/api/friends', { credentials: 'include' }),
-      fetch('/api/invites', { credentials: 'include' }),
+    const seq = ++reloadSeq.current;
+    setRefreshing(true);
+    const [f, i] = await Promise.all([
+      loadList<FriendLists>('/api/friends', 'os amigos'),
+      loadList<InviteLists>('/api/invites', 'os convites'),
     ]);
-    if (friendsRes.ok) {
-      setFriends((await friendsRes.json()) as FriendLists);
-    }
-    if (invitesRes.ok) {
-      setInvites((await invitesRes.json()) as InviteLists);
-    }
+    if (seq !== reloadSeq.current) return; // a newer reload superseded this one
+    if (f.data) setFriends({ ...emptyFriends, ...f.data });
+    if (i.data) setInvites({ ...emptyInvites, ...i.data });
+    setFriendsError(f.error);
+    setInvitesError(i.error);
+    setRefreshing(false);
   }
 
   useEffect(() => {
     void reload();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void reload();
+    };
+    const onFocus = () => void reload();
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      reloadSeq.current++;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function requestFriend(e: FormEvent) {
@@ -117,7 +145,14 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
       {error && <div className="error-text">{error}</div>}
 
       <section className="people-section">
+        <button className="btn btn-ghost btn-small" type="button" onClick={() => void reload()} disabled={refreshing}>
+          {refreshing ? 'Atualizando...' : 'Atualizar'}
+        </button>
+      </section>
+
+      <section className="people-section">
         <h2>Amigos</h2>
+        {friendsError && <div className="error-text">{friendsError}</div>}
         <form className="stack" onSubmit={requestFriend}>
           <input
             className="input"
@@ -180,6 +215,7 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
 
       <section className="people-section">
         <h2>Convites</h2>
+        {invitesError && <div className="error-text">{invitesError}</div>}
         <form className="stack" onSubmit={createInvite}>
           <input
             className="input"
