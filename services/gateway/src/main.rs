@@ -22,14 +22,14 @@ use tokio_tungstenite::{
     connect_async, tungstenite::client::IntoClientRequest, tungstenite::Message as UpstreamMessage,
 };
 
-const ROOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
 #[derive(Clone)]
 struct AppState {
     social_url: String,
     room_http: String,
     jwt_secret: Vec<u8>,
     room_auth_secret: Vec<u8>,
+    room_connect_timeout: Duration,
+    house_access_timeout: Duration,
     http: reqwest::Client,
 }
 
@@ -58,6 +58,8 @@ async fn run(cfg: Config) -> Result<(), ConfigError> {
         room_http: cfg.room_http,
         jwt_secret: cfg.jwt_secret,
         room_auth_secret: cfg.room_auth_secret,
+        room_connect_timeout: Duration::from_secs(5),
+        house_access_timeout: Duration::from_secs(5),
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -79,9 +81,12 @@ fn load_config(
     lookup: impl Fn(&'static str) -> Result<Option<String>, ConfigError>,
 ) -> Result<Config, ConfigError> {
     let env = AppEnv::parse(lookup("APP_ENV")?.as_deref())?;
-    let jwt_secret = validate_secret(env, lookup("JWT_SECRET")?)?;
-    let room_auth_secret = validate_room_auth_secret(env, lookup("ROOM_AUTH_SECRET")?)?;
-    if room_auth_secret == jwt_secret {
+    let jwt_secret = String::from_utf8(validate_secret(env, lookup("JWT_SECRET")?)?)
+        .expect("segredo de sessão em UTF-8");
+    let room_auth_secret =
+        String::from_utf8(validate_room_auth_secret(env, lookup("ROOM_AUTH_SECRET")?)?)
+            .expect("segredo de admissão em UTF-8");
+    if room_auth_secret.trim() == jwt_secret.trim() {
         return Err(ConfigError::new(
             "ROOM_AUTH_SECRET",
             "use um segredo diferente de JWT_SECRET",
@@ -101,8 +106,8 @@ fn load_config(
     };
 
     Ok(Config {
-        jwt_secret,
-        room_auth_secret,
+        jwt_secret: jwt_secret.into_bytes(),
+        room_auth_secret: room_auth_secret.into_bytes(),
         social_url: upstream_url("SOCIAL_URL", "http://127.0.0.1:8081")?,
         room_http: upstream_url("ROOM_URL", "http://127.0.0.1:8082")?,
         addr: validate_bind_addr(
@@ -266,11 +271,16 @@ async fn proxy_ws(
         to_ws_base(&state.room_http),
         encode_identity(&handle)
     );
-    ws.on_upgrade(move |socket| bridge(socket, room_url, room_token))
+    ws.on_upgrade(move |socket| bridge(socket, room_url, room_token, state.room_connect_timeout))
         .into_response()
 }
 
-async fn bridge(mut socket: WebSocket, room_url: String, room_token: String) {
+async fn bridge(
+    mut socket: WebSocket,
+    room_url: String,
+    room_token: String,
+    connect_timeout: Duration,
+) {
     let connect = async {
         let mut request = room_url
             .into_client_request()
@@ -280,7 +290,7 @@ async fn bridge(mut socket: WebSocket, room_url: String, room_token: String) {
         request.headers_mut().insert(HDR_ROOM_TOKEN, token);
         connect_async(request).await.map_err(|err| err.to_string())
     };
-    let upstream = tokio::time::timeout(ROOM_CONNECT_TIMEOUT, connect)
+    let upstream = tokio::time::timeout(connect_timeout, connect)
         .await
         .map_err(|_| "tempo esgotado".to_owned())
         .and_then(|result| result);
@@ -347,7 +357,7 @@ async fn check_house_access(
     let resp = state
         .http
         .get(url)
-        .timeout(Duration::from_secs(5))
+        .timeout(state.house_access_timeout)
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -413,13 +423,16 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error, Message};
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest, handshake::client::Request as BrowserRequest, Error, Message,
+    };
     use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
     use super::{load_config, public_social_url, router, AppState};
 
     const JWT_SECRET: &[u8] = b"sessao-de-teste-do-gateway";
     const ROOM_SECRET: &[u8] = b"autorizacao-de-teste-do-room";
+    const TEST_UPSTREAM_TIMEOUT: Duration = Duration::from_millis(200);
     type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
     #[test]
@@ -464,14 +477,25 @@ mod tests {
 
     #[test]
     fn room_auth_secret_must_differ_from_jwt_secret() {
-        let result = load_config(|name| {
-            Ok(match name {
-                "APP_ENV" => Some("dev".into()),
-                "JWT_SECRET" | "ROOM_AUTH_SECRET" => Some("segredo-compartilhado".into()),
-                _ => None,
-            })
-        });
-        assert_eq!(result.err().unwrap().variable, "ROOM_AUTH_SECRET");
+        for (jwt_secret, room_secret) in [
+            ("segredo-compartilhado", "segredo-compartilhado"),
+            (" segredo-compartilhado", "segredo-compartilhado\t"),
+        ] {
+            let result = load_config(|name| {
+                Ok(match name {
+                    "APP_ENV" => Some("dev".into()),
+                    "JWT_SECRET" => Some(jwt_secret.into()),
+                    "ROOM_AUTH_SECRET" => Some(room_secret.into()),
+                    _ => None,
+                })
+            });
+            let err = result.err().unwrap();
+            assert_eq!(err.variable, "ROOM_AUTH_SECRET");
+            assert_eq!(
+                err.to_string(),
+                "ROOM_AUTH_SECRET: use um segredo diferente de JWT_SECRET"
+            );
+        }
     }
 
     #[test]
@@ -516,6 +540,8 @@ mod tests {
             room_http,
             jwt_secret: JWT_SECRET.to_vec(),
             room_auth_secret: ROOM_SECRET.to_vec(),
+            room_connect_timeout: TEST_UPSTREAM_TIMEOUT,
+            house_access_timeout: TEST_UPSTREAM_TIMEOUT,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(20))
@@ -537,10 +563,7 @@ mod tests {
         .await
     }
 
-    fn browser_request(
-        gateway_url: &str,
-        house: &str,
-    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    fn browser_request(gateway_url: &str, house: &str) -> BrowserRequest {
         let url = format!(
             "ws://{}/ws/houses/{house}",
             gateway_url.strip_prefix("http://").unwrap()
@@ -554,14 +577,11 @@ mod tests {
         request
     }
 
-    async fn browser_socket(gateway_url: &str) -> Socket {
-        let (socket, response) = timeout(
-            Duration::from_secs(2),
-            connect_async(browser_request(gateway_url, "%20BiA%20")),
-        )
-        .await
-        .expect("timeout aguardando upgrade do gateway")
-        .unwrap();
+    async fn browser_socket(request: BrowserRequest) -> Socket {
+        let (socket, response) = timeout(Duration::from_secs(2), connect_async(request))
+            .await
+            .expect("timeout aguardando upgrade do gateway")
+            .unwrap();
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         socket
     }
@@ -640,6 +660,8 @@ mod tests {
             room_http: String::new(),
             jwt_secret: Vec::new(),
             room_auth_secret: Vec::new(),
+            room_connect_timeout: TEST_UPSTREAM_TIMEOUT,
+            house_access_timeout: TEST_UPSTREAM_TIMEOUT,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
                 .build()
@@ -725,6 +747,8 @@ mod tests {
             room_http: "http://127.0.0.1:9".into(),
             jwt_secret: secret.clone(),
             room_auth_secret: ROOM_SECRET.to_vec(),
+            room_connect_timeout: TEST_UPSTREAM_TIMEOUT,
+            house_access_timeout: TEST_UPSTREAM_TIMEOUT,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(2))
@@ -837,6 +861,7 @@ mod tests {
 
     #[tokio::test]
     async fn room_receives_only_signed_admission_and_gateway_forwards_close() {
+        const FORGED_TOKEN: &str = "token-forjado-pelo-cliente";
         let room = Router::new().route(
             "/ws/houses/bia",
             get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
@@ -850,7 +875,9 @@ mod tests {
                     assert!(!headers.contains_key(name));
                 }
                 assert!(!headers.contains_key(header::COOKIE));
+                assert_eq!(headers.get_all(HDR_ROOM_TOKEN).iter().count(), 1);
                 let token = headers[HDR_ROOM_TOKEN].to_str().unwrap();
+                assert_ne!(token, FORGED_TOKEN);
                 let claims = verify_room_token(ROOM_SECRET, token, "bia").unwrap();
                 assert_eq!(claims.uid, "u-bia");
                 assert_eq!(claims.handle, "bia");
@@ -870,7 +897,16 @@ mod tests {
             }),
         );
         let gateway_url = serve_gateway(authorized_social().await, serve(room).await).await;
-        let mut socket = browser_socket(&gateway_url).await;
+        let mut request = browser_request(&gateway_url, "%20BiA%20");
+        for (name, value) in [
+            (HDR_USER_ID, "u-forjado"),
+            (HDR_HANDLE, "apelido-forjado"),
+            (HDR_IS_OWNER, "false"),
+            (HDR_ROOM_TOKEN, FORGED_TOKEN),
+        ] {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+        let mut socket = browser_socket(request).await;
         let frame = browser_frame(&mut socket).await;
         let snapshot: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
         assert_eq!(snapshot["type"], "snapshot");
@@ -882,7 +918,7 @@ mod tests {
 
     async fn assert_room_unavailable(room_url: String) {
         let gateway_url = serve_gateway(authorized_social().await, room_url).await;
-        let mut socket = browser_socket(&gateway_url).await;
+        let mut socket = browser_socket(browser_request(&gateway_url, "%20BiA%20")).await;
         let frame = browser_frame(&mut socket).await;
         let error: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
         assert_eq!(error["type"], "error");

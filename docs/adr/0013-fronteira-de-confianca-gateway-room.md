@@ -23,9 +23,10 @@ O `room` valida a assinatura, a validade e a casa antes do upgrade. A identidade
 dono vêm das claims verificadas. O ator admite a sessão depois do upgrade, respeitando o limite de sete
 pessoas, incluindo o dono.
 
-Os dois serviços compartilham o `ROOM_AUTH_SECRET`, dedicado à admissão. Ambos validam o valor ao iniciar.
-Com `APP_ENV=dev`, há um valor padrão local. Em produção, o segredo precisa de pelo menos 32 bytes e deve ser
-diferente dos valores de desenvolvimento e do `JWT_SECRET`.
+Os dois serviços compartilham o `ROOM_AUTH_SECRET`, dedicado à admissão. Com `APP_ENV=dev`, há um valor
+padrão local. Em produção, os dois serviços exigem pelo menos 32 bytes após remover espaços das extremidades
+e rejeitam os valores de desenvolvimento. O `gateway` detém os dois segredos e exige que o
+`ROOM_AUTH_SECRET` e o `JWT_SECRET` sejam diferentes após remover esses espaços.
 
 O token e o isolamento de rede são camadas complementares. O `room` continua sendo um serviço interno,
 acessível apenas pelo `gateway`.
@@ -39,6 +40,8 @@ acessível apenas pelo `gateway`.
 
 - O `room` valida a autorização com o segredo de admissão. A consulta ao `social` e o segredo do JWT de
   sessão ficam no fluxo atendido pelo `gateway`.
+- O token admite mais de um uso durante seus 30 segundos de validade por quem já tem acesso à rede interna
+  do `room`. O isolamento de rede torna esse risco de reutilização aceitável.
 - A revisão de qualquer manifesto ou Compose que mude a exposição do `room` (`ROOM_ADDR`, `Service`, Ingress)
   continua fazendo parte da fronteira de segurança.
 - A proteção de `/internal/house-access` no `social` continua topológica. O endpoint fica na rede interna,

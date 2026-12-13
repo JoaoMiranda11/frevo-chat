@@ -87,7 +87,8 @@ fn validate_shared_secret(
 ) -> Result<Vec<u8>, ConfigError> {
     let value = env.with_dev_default(value, dev_default);
     let secret = require_non_empty(variable, value.as_deref())?;
-    if env == AppEnv::Prod && (SECRET_PLACEHOLDERS.contains(&secret.trim()) || secret.len() < 32) {
+    let trimmed = secret.trim();
+    if env == AppEnv::Prod && (SECRET_PLACEHOLDERS.contains(&trimmed) || trimmed.len() < 32) {
         return Err(ConfigError::new(
             variable,
             "use um segredo de pelo menos 32 bytes diferente dos valores de desenvolvimento",
@@ -227,11 +228,13 @@ mod tests {
             DEV_ROOM_AUTH_SECRET.as_bytes()
         );
         let padded_placeholder = format!("        {DEV_ROOM_AUTH_SECRET}        ");
+        let padded_short_secret = format!("{}ab", " ".repeat(30));
         for value in [
             None,
             Some(""),
             Some(DEV_ROOM_AUTH_SECRET),
             Some(&padded_placeholder),
+            Some(&padded_short_secret),
         ] {
             assert_eq!(
                 validate_room_auth_secret(AppEnv::Prod, value.map(str::to_owned))
@@ -240,7 +243,7 @@ mod tests {
                 "ROOM_AUTH_SECRET"
             );
         }
-        let secret = "x".repeat(32);
+        let secret = format!(" {}\t", "x".repeat(32));
         assert_eq!(
             validate_room_auth_secret(AppEnv::Prod, Some(secret.clone())).unwrap(),
             secret.as_bytes()

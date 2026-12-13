@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{rejection::WebSocketUpgradeRejection, Message, WebSocket};
 use axum::extract::{Path, State, WebSocketUpgrade};
@@ -10,6 +11,8 @@ use tokio::sync::mpsc;
 
 use crate::astar::Point;
 use crate::house::{Avatar, Event, House, JoinError, Manager};
+
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct RoomState {
@@ -61,39 +64,56 @@ async fn session(mut socket: WebSocket, manager: Arc<Manager>, claims: RoomAdmis
     };
 
     let session_id = session.id();
-    let replaced = tokio::select! {
+    let actor_closed = tokio::select! {
         biased;
-        replaced = session.wait_for_replacement() => replaced,
-        () = relay(&mut socket, &house, &user_id, session_id, &mut rx) => false,
+        replaced = session.wait_for_replacement() => !replaced,
+        actor_closed = relay(&mut socket, &house, &user_id, session_id, &mut rx) => actor_closed,
     };
-    if replaced {
+    if session.was_replaced() {
         send_error_and_close(
             &mut socket,
             "session_replaced",
             "outra conexão assumiu sua sessão nesta casa".into(),
         )
         .await;
+    } else if actor_closed {
+        close_socket(&mut socket, None).await;
     }
 }
 
 async fn send_error_and_close(socket: &mut WebSocket, code: &str, message: String) {
-    let ev = Event::Error {
+    let error = Event::Error {
         code: code.into(),
         message,
     };
-    if let Ok(text) = serde_json::to_string(&ev) {
-        let _ = socket.send(Message::Text(text.into())).await;
-    }
-    let _ = socket.send(Message::Close(None)).await;
+    close_socket(socket, Some(error)).await;
 }
 
+async fn close_socket(socket: &mut WebSocket, error: Option<Event>) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        if let Some(text) = error.and_then(|event| serde_json::to_string(&event).ok()) {
+            let _ = socket.send(Message::Text(text.into())).await;
+        }
+        if socket.send(Message::Close(None)).await.is_err() {
+            return;
+        }
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+// Retorna true quando o canal de eventos da casa fecha.
 async fn relay(
     socket: &mut WebSocket,
     house: &House,
     user_id: &str,
     session_id: u64,
     rx: &mut mpsc::Receiver<Event>,
-) {
+) -> bool {
     loop {
         tokio::select! {
             ev = rx.recv() => {
@@ -101,10 +121,10 @@ async fn relay(
                     Some(ev) => {
                         let Ok(text) = serde_json::to_string(&ev) else { continue };
                         if socket.send(Message::Text(text.into())).await.is_err() {
-                            break;
+                            return false;
                         }
                     }
-                    None => break,
+                    None => return true,
                 }
             }
             incoming = socket.recv() => {
@@ -112,7 +132,7 @@ async fn relay(
                     Some(Ok(Message::Text(text))) => {
                         handle_client(house, user_id, session_id, text.as_str()).await;
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return false,
                     _ => {}
                 }
             }

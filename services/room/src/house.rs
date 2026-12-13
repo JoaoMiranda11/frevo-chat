@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use frevo_auth::normalize_house_handle;
 use serde::Serialize;
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::astar::{find_path, Point};
@@ -109,8 +110,10 @@ enum Command {
 pub struct Session {
     id: u64,
     replaced: oneshot::Receiver<()>,
+    replacement: Option<bool>,
     user_id: String,
-    cmds: mpsc::WeakSender<Command>,
+    cmds: Option<mpsc::WeakSender<Command>>,
+    runtime: Handle,
 }
 
 impl Session {
@@ -119,13 +122,34 @@ impl Session {
     }
 
     pub async fn wait_for_replacement(&mut self) -> bool {
-        (&mut self.replaced).await.is_ok()
+        if let Some(replaced) = self.replacement {
+            return replaced;
+        }
+        let replaced = (&mut self.replaced).await.is_ok();
+        self.replacement = Some(replaced);
+        replaced
+    }
+
+    pub fn was_replaced(&mut self) -> bool {
+        if let Some(replaced) = self.replacement {
+            return replaced;
+        }
+        let replaced = match self.replaced.try_recv() {
+            Ok(()) => true,
+            Err(oneshot::error::TryRecvError::Closed) => false,
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+        };
+        self.replacement = Some(replaced);
+        replaced
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let Some(cmds) = self.cmds.upgrade() else {
+        if self.was_replaced() {
+            return;
+        }
+        let Some(cmds) = self.cmds.as_ref().and_then(mpsc::WeakSender::upgrade) else {
             return;
         };
         let leave = Command::Leave {
@@ -134,7 +158,7 @@ impl Drop for Session {
             done: None,
         };
         if let Err(mpsc::error::TrySendError::Full(leave)) = cmds.try_send(leave) {
-            tokio::spawn(async move {
+            self.runtime.spawn(async move {
                 let _ = cmds.send(leave).await;
             });
         }
@@ -156,6 +180,7 @@ impl House {
         let tick = if tick.is_zero() { DEFAULT_TICK } else { tick };
         let (cmds_tx, cmds_rx) = mpsc::channel(64);
         let (stop_tx, stop_rx) = watch::channel(false);
+        let runtime = Handle::current();
         let actor = Actor {
             handle,
             width: DEFAULT_WIDTH,
@@ -163,11 +188,12 @@ impl House {
             blocked: HashSet::new(),
             members: HashMap::new(),
             cmds: cmds_tx.downgrade(),
+            runtime: runtime.clone(),
             last_session_id: 0,
             tick_count: 0,
             on_exit: Box::new(on_exit),
         };
-        tokio::spawn(actor.run(cmds_rx, stop_rx, tick));
+        runtime.spawn(actor.run(cmds_rx, stop_rx, tick));
         Self {
             cmds: cmds_tx,
             stop: stop_tx,
@@ -242,6 +268,7 @@ struct Actor {
     blocked: HashSet<Point>,
     members: HashMap<String, Member>,
     cmds: mpsc::WeakSender<Command>,
+    runtime: Handle,
     last_session_id: u64,
     tick_count: u64,
     on_exit: Box<dyn Fn(String) + Send + Sync>,
@@ -266,6 +293,7 @@ impl Actor {
                         break;
                     }
                 }
+                _ = ticker.tick(), if !self.members.is_empty() => self.tick(),
                 cmd = cmds.recv() => {
                     match cmd {
                         Some(Command::Join { avatar, send, reply }) => {
@@ -286,7 +314,6 @@ impl Actor {
                         None => break,
                     }
                 }
-                _ = ticker.tick() => self.tick(),
             }
             if self.members.is_empty() {
                 break;
@@ -318,22 +345,25 @@ impl Actor {
         let session = Session {
             id: session_id,
             replaced: notification,
+            replacement: None,
             user_id: avatar.user_id.clone(),
-            cmds: self.cmds.clone(),
+            cmds: Some(self.cmds.clone()),
+            runtime: self.runtime.clone(),
         };
         // Se a resposta for descartada após o envio, Session devolve a vaga ao cair.
-        if reply.send(Ok(session)).is_err() {
+        if let Err(Ok(mut session)) = reply.send(Ok(session)) {
+            session.cmds = None;
             return;
         }
 
         if let Some(existing) = self.members.get_mut(&avatar.user_id) {
             let previous = std::mem::replace(&mut existing.replaced, replaced);
             existing.session_id = session_id;
+            let _ = previous.send(());
             existing.send = send.clone();
             avatar.x = existing.avatar.x;
             avatar.y = existing.avatar.y;
             existing.avatar = avatar;
-            let _ = previous.send(());
             self.send_snapshot(&send);
             return;
         }
@@ -773,10 +803,12 @@ mod tests {
             .into_iter()
             .find(|a| a.user_id == "b")
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), &mut old.replaced)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), old.wait_for_replacement())
+                .await
+                .unwrap()
+        );
+        assert!(old.was_replaced());
 
         house
             .move_to(
@@ -823,6 +855,75 @@ mod tests {
         house.chat("b", back.id, "voltei").await;
         let event = take(&mut rx_a, |ev| matches!(ev, Event::Chat { .. })).await;
         assert!(matches!(event, Event::Chat { text, .. } if text == "voltei"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacement_is_observable_when_the_old_event_channel_wakes() {
+        use std::task::{Context, Wake, Waker};
+
+        struct ObserveReplacement(Mutex<(Session, Option<bool>)>);
+
+        impl Wake for ObserveReplacement {
+            fn wake(self: Arc<Self>) {
+                let mut state = self.0.lock().unwrap();
+                state.1 = Some(state.0.was_replaced());
+            }
+        }
+
+        let house = House::spawn("ana".into(), DEFAULT_TICK, |_| {});
+        let (tx_old, mut rx_old) = mpsc::channel(8);
+        let old = house.join(person("a", "ana"), tx_old).await.unwrap();
+        snapshot(&mut rx_old).await;
+
+        // O fechamento do canal acorda o consumidor ainda na chamada que descarta o sender.
+        let probe = Arc::new(ObserveReplacement(Mutex::new((old, None))));
+        let waker = Waker::from(probe.clone());
+        assert!(rx_old
+            .poll_recv(&mut Context::from_waker(&waker))
+            .is_pending());
+
+        let (tx_current, mut rx_current) = mpsc::channel(8);
+        let _current = house.join(person("a", "ana"), tx_current).await.unwrap();
+        snapshot(&mut rx_current).await;
+        assert_eq!(probe.0.lock().unwrap().1, Some(true));
+    }
+
+    #[test]
+    fn session_drop_releases_its_seat_outside_the_runtime_with_a_full_mailbox() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (house, _observer, mut rx_observer, departing) = runtime.block_on(async {
+            let house = House::spawn("ana".into(), DEFAULT_TICK, |_| {});
+            let (tx_observer, mut rx_observer) = mpsc::channel(8);
+            let observer = house.join(person("a", "ana"), tx_observer).await.unwrap();
+            snapshot(&mut rx_observer).await;
+            let (tx_departing, _rx_departing) = mpsc::channel(8);
+            let departing = house.join(person("b", "bia"), tx_departing).await.unwrap();
+            (house, observer, rx_observer, departing)
+        });
+
+        for _ in 0..house.cmds.max_capacity() {
+            house
+                .cmds
+                .try_send(Command::Chat {
+                    user_id: "b".into(),
+                    session_id: departing.id(),
+                    text: String::new(),
+                })
+                .unwrap();
+        }
+        assert_eq!(house.cmds.capacity(), 0);
+        drop(departing);
+
+        runtime.block_on(async {
+            let left = take(&mut rx_observer, |event| {
+                matches!(event, Event::AvatarLeft { .. })
+            })
+            .await;
+            assert!(matches!(left, Event::AvatarLeft { user_id } if user_id == "b"));
+        });
     }
 
     #[tokio::test]
@@ -884,7 +985,7 @@ mod tests {
         .expect("timeout na corrida entre a saída e a volta");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn last_seat_admits_exactly_one_distinct_contender() {
         for round in 0..20 {
             tokio::time::timeout(Duration::from_secs(2), last_seat_round())
@@ -914,18 +1015,35 @@ mod tests {
             }
         }
 
-        let (tx_b, mut rx_b) = mpsc::channel(8);
-        let (tx_c, mut rx_c) = mpsc::channel(8);
-        let (b, c) = tokio::join!(
-            house.join(person("b", "bia"), tx_b),
-            house.join(person("c", "caio"), tx_c),
-        );
-        let (winner, winner_id, loser, winner_rx) = match (b, c) {
-            (Ok(session), Err(JoinError::Full)) => (session, "b", person("c", "caio"), &mut rx_b),
-            (Err(JoinError::Full), Ok(session)) => (session, "c", person("b", "bia"), &mut rx_c),
-            other => panic!("esperava uma admissão e uma casa lotada: {other:?}"),
-        };
-        let avatars = snapshot(winner_rx).await;
+        const CONTENDERS: usize = 4;
+        let barrier = Arc::new(tokio::sync::Barrier::new(CONTENDERS));
+        let mut tasks = Vec::new();
+        for i in 0..CONTENDERS {
+            let house = house.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                let id = format!("candidato-{i}");
+                let avatar = person(&id, &id);
+                let (tx, rx) = mpsc::channel(8);
+                barrier.wait().await;
+                let result = house.join(avatar.clone(), tx).await;
+                (avatar, rx, result)
+            }));
+        }
+        let mut winners = Vec::new();
+        let mut losers = Vec::new();
+        for task in tasks {
+            let (avatar, rx, result) = task.await.unwrap();
+            match result {
+                Ok(session) => winners.push((avatar.user_id, rx, session)),
+                Err(JoinError::Full) => losers.push(avatar),
+                Err(err) => panic!("esperava uma admissão ou casa lotada: {err}"),
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(losers.len(), CONTENDERS - 1);
+        let (winner_id, mut winner_rx, winner) = winners.pop().unwrap();
+        let avatars = snapshot(&mut winner_rx).await;
         let unique: HashSet<_> = avatars
             .iter()
             .map(|avatar| avatar.user_id.as_str())
@@ -935,9 +1053,9 @@ mod tests {
         assert!(avatars
             .iter()
             .any(|avatar| avatar.user_id == "a" && avatar.is_owner));
-        assert!(unique.contains(winner_id));
+        assert!(unique.contains(winner_id.as_str()));
 
-        house.leave(winner_id, winner.id).await;
+        house.leave(&winner_id, winner.id).await;
         for (_, rx) in &mut incumbents {
             assert!(
                 matches!(rx.try_recv(), Ok(Event::AvatarJoined { avatar }) if avatar.user_id == winner_id)
@@ -952,6 +1070,7 @@ mod tests {
         }
 
         let (tx, mut rx) = mpsc::channel(8);
+        let loser = losers.pop().unwrap();
         let loser_id = loser.user_id.clone();
         let _admitted = house.join(loser, tx).await.unwrap();
         let avatars = snapshot(&mut rx).await;

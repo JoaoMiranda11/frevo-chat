@@ -1,29 +1,40 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::{routing::get, Router};
 use frevo_auth::{
     issue_room_token, Claims, HDR_AVATAR_URL, HDR_DISPLAY_NAME, HDR_HANDLE, HDR_IS_OWNER,
     HDR_ROOM_TOKEN, HDR_USER_ID,
 };
+use frevo_room::{
+    house::{Avatar, Manager},
+    ws::{self, RoomState},
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Barrier};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest, handshake::client::Request, http::StatusCode, Error, Message,
 };
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async, connect_async_with_config, MaybeTlsStream, WebSocketStream,
+};
 
 const ROOM_SECRET: &[u8] = b"segredo-da-sala-de-teste";
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn serve_room() -> String {
+    serve(frevo_room::router(ROOM_SECRET.to_vec())).await
+}
+
+async fn serve(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, frevo_room::router(ROOM_SECRET.to_vec()))
-            .await
-            .unwrap();
+        axum::serve(listener, app).await.unwrap();
     });
     format!("ws://{addr}/ws/houses/ana")
 }
@@ -47,10 +58,13 @@ fn signed_request(url: &str, id: &str, house: &str, owner: bool) -> Request {
 }
 
 async fn connect(request: Request) -> Socket {
-    let (socket, response) = timeout(Duration::from_secs(2), connect_async(request))
-        .await
-        .expect("timeout aguardando upgrade")
-        .unwrap();
+    let (socket, response) = timeout(
+        Duration::from_secs(2),
+        connect_async_with_config(request, None, true),
+    )
+    .await
+    .expect("timeout aguardando upgrade")
+    .unwrap();
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
     socket
 }
@@ -75,8 +89,9 @@ async fn frame(socket: &mut Socket) -> Message {
 }
 
 async fn event(socket: &mut Socket) -> Value {
-    let Message::Text(text) = frame(socket).await else {
-        panic!("esperava quadro de texto");
+    let message = frame(socket).await;
+    let Message::Text(text) = message else {
+        panic!("esperava quadro de texto, recebi {message:?}");
     };
     serde_json::from_str(text.as_str()).unwrap()
 }
@@ -134,62 +149,156 @@ async fn valid_token_upgrades_and_snapshot_uses_only_signed_identity() {
     assert_eq!(avatar["is_owner"], false);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replaced_socket_gets_error_and_close() {
-    let url = serve_room().await;
-    let mut old = connect(signed_request(&url, "u-ana", "ana", true)).await;
-    assert_eq!(event(&mut old).await["type"], "snapshot");
-    let mut current = connect(signed_request(&url, "u-ana", "ana", true)).await;
-    assert_eq!(
-        event(&mut current).await["avatars"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let mut tasks = tokio::task::JoinSet::new();
+    for group in 0..24 {
+        tasks.spawn(async move {
+            let url = serve_room().await;
+            for round in 0..30 {
+                let round = group * 30 + round;
+                timeout(Duration::from_secs(5), replacement_round(&url, round))
+                    .await
+                    .unwrap_or_else(|_| panic!("timeout na rodada de substituição {round}"));
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}
 
-    let error = event(&mut old).await;
-    assert_eq!(error["type"], "error");
+async fn replacement_round(url: &str, round: usize) {
+    let mut old = connect(signed_request(url, "u-ana", "ana", true)).await;
+    assert_eq!(event(&mut old).await["type"], "snapshot");
+    for _ in 0..8 {
+        old.send(Message::text(
+            r#"{"type":"chat","text":"mensagem da sessão antiga"}"#,
+        ))
+        .await
+        .unwrap();
+    }
+    assert_eq!(event(&mut old).await["type"], "chat");
+
+    let request = signed_request(url, "u-ana", "ana", true);
+    let current = tokio::spawn(async move {
+        let mut socket = connect(request).await;
+        let snapshot = event(&mut socket).await;
+        assert_eq!(snapshot["type"], "snapshot");
+        assert_eq!(snapshot["avatars"].as_array().unwrap().len(), 1);
+        socket
+    });
+    let error = loop {
+        let event = event(&mut old).await;
+        match event["type"].as_str() {
+            Some("error") => break event,
+            Some("chat") => assert_eq!(event["user_id"], "u-ana"),
+            other => panic!("evento inesperado na rodada de substituição {round}: {other:?}"),
+        }
+    };
     assert_eq!(error["code"], "session_replaced");
     assert!(error["message"].is_string());
     assert!(matches!(frame(&mut old).await, Message::Close(_)));
+    current.await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn last_seat_race_keeps_the_winner_open_and_rejects_the_loser() {
+#[tokio::test]
+async fn actor_shutdown_sends_close_to_the_socket() {
+    let manager = Arc::new(Manager::new());
+    let url = serve(
+        Router::new()
+            .route("/ws/houses/{handle}", get(ws::ws))
+            .with_state(RoomState {
+                manager: manager.clone(),
+                room_auth_secret: ROOM_SECRET.to_vec(),
+            }),
+    )
+    .await;
+    let mut socket = connect(signed_request(&url, "u-ana", "ana", true)).await;
+    assert_eq!(event(&mut socket).await["type"], "snapshot");
+
+    let (tx, _rx) = mpsc::channel(8);
+    let (house, _observer) = manager
+        .join(
+            "ana",
+            Avatar {
+                user_id: "u-bia".into(),
+                handle: "bia".into(),
+                display_name: "Bia".into(),
+                avatar_url: String::new(),
+                is_owner: false,
+                x: 0,
+                y: 0,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(event(&mut socket).await["type"], "avatar_joined");
+    house.stop();
+    assert!(matches!(frame(&mut socket).await, Message::Close(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_seat_race_keeps_the_winner_open_and_rejects_the_losers() {
+    for round in 0..5 {
+        timeout(Duration::from_secs(5), last_seat_round())
+            .await
+            .unwrap_or_else(|_| panic!("timeout na rodada {round}"));
+    }
+}
+
+async fn last_seat_round() {
+    const INCUMBENTS: usize = 6;
+    const CONTENDERS: usize = 4;
     let url = serve_room().await;
     let mut incumbents = Vec::new();
-    for i in 0..6 {
+    for i in 0..INCUMBENTS {
         let mut socket = connect(signed_request(&url, &format!("u-{i}"), "ana", i == 0)).await;
         let snapshot = event(&mut socket).await;
         assert_eq!(snapshot["type"], "snapshot");
         assert_eq!(snapshot["avatars"].as_array().unwrap().len(), i + 1);
         incumbents.push(socket);
     }
+    for (i, socket) in incumbents.iter_mut().enumerate() {
+        for j in i + 1..INCUMBENTS {
+            let joined = event(socket).await;
+            assert_eq!(joined["type"], "avatar_joined");
+            assert_eq!(joined["avatar"]["user_id"], format!("u-{j}"));
+        }
+    }
 
-    let (mut first, mut second) = tokio::join!(
-        connect(signed_request(&url, "u-primeiro", "ana", false)),
-        connect(signed_request(&url, "u-segundo", "ana", false)),
-    );
-    let (first_event, second_event) = tokio::join!(event(&mut first), event(&mut second));
-    let (winner, winner_id, snapshot, loser, error) =
-        match (first_event["type"].as_str(), second_event["type"].as_str()) {
-            (Some("snapshot"), Some("error")) => (
-                &mut first,
-                "u-primeiro",
-                first_event,
-                &mut second,
-                second_event,
-            ),
-            (Some("error"), Some("snapshot")) => (
-                &mut second,
-                "u-segundo",
-                second_event,
-                &mut first,
-                first_event,
-            ),
-            other => panic!("esperava um snapshot e um erro: {other:?}"),
-        };
+    let barrier = Arc::new(Barrier::new(CONTENDERS));
+    let mut tasks = Vec::new();
+    for i in 0..CONTENDERS {
+        let id = format!("candidato-{i}");
+        let request = signed_request(&url, &id, "ana", false);
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let mut socket = connect(request).await;
+            let first = event(&mut socket).await;
+            (id, socket, first)
+        }));
+    }
+    let mut winners = Vec::new();
+    let mut rejected = 0;
+    for task in tasks {
+        let (id, mut socket, first) = task.await.unwrap();
+        match first["type"].as_str() {
+            Some("snapshot") => winners.push((id, socket, first)),
+            Some("error") => {
+                assert_eq!(first["code"], "house_full");
+                assert!(first["message"].is_string());
+                assert!(matches!(frame(&mut socket).await, Message::Close(_)));
+                rejected += 1;
+            }
+            other => panic!("esperava um snapshot ou um erro: {other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(rejected, CONTENDERS - 1);
+    let (winner_id, mut winner, snapshot) = winners.pop().unwrap();
     let avatars = snapshot["avatars"].as_array().unwrap();
     let ids: HashSet<_> = avatars
         .iter()
@@ -197,22 +306,24 @@ async fn last_seat_race_keeps_the_winner_open_and_rejects_the_loser() {
         .collect();
     assert_eq!(avatars.len(), 7);
     assert_eq!(ids.len(), 7);
-    assert!(ids.contains(winner_id));
+    assert!(ids.contains(winner_id.as_str()));
     assert!(avatars
         .iter()
         .any(|avatar| avatar["user_id"] == "u-0" && avatar["is_owner"] == true));
-    assert_eq!(error["code"], "house_full");
-    assert!(error["message"].is_string());
-    assert!(matches!(frame(loser).await, Message::Close(_)));
-
     winner
         .send(Message::text(
             json!({"type": "chat", "text": "cheguei"}).to_string(),
         ))
         .await
         .unwrap();
-    let reply = event(winner).await;
+    let reply = event(&mut winner).await;
     assert_eq!(reply["type"], "chat");
     assert_eq!(reply["user_id"], winner_id);
     assert_eq!(reply["text"], "cheguei");
+    for socket in &mut incumbents {
+        let joined = event(socket).await;
+        assert_eq!(joined["type"], "avatar_joined");
+        assert_eq!(joined["avatar"]["user_id"], winner_id);
+        assert_eq!(event(socket).await, reply);
+    }
 }
