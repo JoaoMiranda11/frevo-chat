@@ -1,10 +1,16 @@
-.PHONY: db-up db-down run-social run-room run-gateway run-web test build
+.PHONY: up down db-up db-down run-social run-room run-gateway run-web test build
+
+up:
+	docker compose up --build -d --wait --wait-timeout 120
+
+down:
+	docker compose down
 
 db-up:
 	docker compose up -d postgres
 
 db-down:
-	docker compose down
+	docker compose stop postgres
 
 run-social:
 	cargo run -p frevo-social

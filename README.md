@@ -11,23 +11,33 @@ Ele é sem fins lucrativos e também serve para praticar Kubernetes, Kafka, Argo
 - Vocabulário do domínio: [GLOSSARY.md](GLOSSARY.md)
 - Decisões de arquitetura: [docs/adr/](docs/adr/)
 
+## Desenvolvimento local
+
+Com Docker Engine 28 ou mais recente e Docker Compose, execute `make up`. Quando o comando
+terminar, abra http://localhost:5173. O Docker Compose
+constrói e inicia o frontend React/Vite, o gateway, o social, o room e o Postgres, e aguarda
+até 120 segundos pela prontidão dos serviços. Para usar login Google, configure
+`GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` no arquivo local `.env` e cadastre
+`http://localhost:8787/auth/google/callback` como URI de retorno. Rode `make up` novamente
+após alterar o código ou a configuração. Use `make down` para encerrar a stack preservando o banco.
+
 ## Branches
 
-- `main`: o produto. Backend em Rust e front em React, no desenho desta spec.
+- `main`: o produto. Hoje o gateway, o social e o room são implementados em Rust.
 - `manual`: sandbox em Go do mesmo esqueleto. O trabalho ali é feito à mão e não segue a linha do produto.
 
 ## Stack
 
 | Camada | Escolha | ADR |
 |---|---|---|
-| Backend | Microsserviços em Rust (Tokio, Axum). gRPC/Connect interno quando os serviços se falarem de verdade | [0012](docs/adr/0012-backend-em-rust-na-main.md), [0002](docs/adr/0002-microsservicos-por-eventos-com-kafka.md) |
+| Backend | Microsserviços em Kubernetes, com Go, Python ou Rust conforme a necessidade de cada serviço. gRPC/Connect interno quando os serviços se falarem de verdade | [0012](docs/adr/0012-backend-em-rust-na-main.md), [0002](docs/adr/0002-microsservicos-por-eventos-com-kafka.md) |
 | Autenticação | Google OAuth no `social`, JWT em cookie `HttpOnly` + `Secure` | [0011](docs/adr/0011-autenticacao-google-oauth-e-jwt.md), [0014](docs/adr/0014-configuracao-e-segredos-dos-servicos.md) |
 | Tempo real | Casa como ator, WebSocket, Redis para escala e pub/sub | [0003](docs/adr/0003-casa-como-ator-com-dono.md), [0013](docs/adr/0013-fronteira-de-confianca-gateway-room.md) |
 | Voz e vídeo | LiveKit (SFU), assinaturas controladas pelo `room` | [0004](docs/adr/0004-voz-por-aproximacao-com-livekit.md) |
 | Chat e moderação | Chat efêmero em memória; moderação no mural + denúncias | [0005](docs/adr/0005-chat-efemero.md) |
 | Banco | Postgres (CloudNativePG), um schema por serviço, outbox | [0006](docs/adr/0006-postgres-schema-por-servico-e-outbox.md) |
 | Mídia | DO Spaces em produção, MinIO local (API S3) | [0007](docs/adr/0007-armazenamento-de-objetos-s3.md) |
-| Front | React + Vite + PixiJS; Tauri adiado | [0008](docs/adr/0008-front-web-primeiro.md) |
+| Front | React + Vite + PixiJS na interface, com Tauri (Rust) previsto para o cliente desktop | [0008](docs/adr/0008-front-web-primeiro.md) |
 | Infra | DigitalOcean, Terraform, ArgoCD (repo GitOps separado), GitHub Actions | [0009](docs/adr/0009-infra-gitops-na-digitalocean.md), [0010](docs/adr/0010-onde-ficam-os-manifests.md) |
 
 ## Serviços iniciais

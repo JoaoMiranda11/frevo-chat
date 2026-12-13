@@ -28,7 +28,7 @@ struct AppState {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().with_target(false).init();
-    let addr = env_or("GATEWAY_ADDR", "127.0.0.1:8080");
+    let addr = env_or("GATEWAY_ADDR", "127.0.0.1:8787");
     let social_url = env_or("SOCIAL_URL", "http://127.0.0.1:8081");
     let room_http = env_or("ROOM_URL", "http://127.0.0.1:8082");
     let state = AppState {
@@ -69,7 +69,9 @@ async fn proxy_social(State(state): State<AppState>, req: Request<Body>) -> Resp
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or("/");
-    let url = format!("{}{path}", state.social_url.trim_end_matches('/'));
+    let Some(url) = public_social_url(&state.social_url, path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
     let mut headers = HeaderMap::new();
@@ -118,6 +120,29 @@ async fn proxy_social(State(state): State<AppState>, req: Request<Body>) -> Resp
     }
     let bytes = upstream.bytes().await.unwrap_or_default();
     (status, out, bytes).into_response()
+}
+
+fn public_social_url(base: &str, path_and_query: &str) -> Option<reqwest::Url> {
+    let base = reqwest::Url::parse(base).ok()?;
+    let url = base.join(path_and_query).ok()?;
+    let path = url.path();
+    if url.origin() != base.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(path.starts_with("/api/") || path.starts_with("/auth/"))
+    {
+        return None;
+    }
+
+    // A normalização da URL preserva separadores codificados no caminho.
+    if path
+        .as_bytes()
+        .windows(3)
+        .any(|bytes| bytes.eq_ignore_ascii_case(b"%2f") || bytes.eq_ignore_ascii_case(b"%5c"))
+    {
+        return None;
+    }
+    Some(url)
 }
 
 async fn proxy_ws(
@@ -300,20 +325,30 @@ fn env_or(key: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     use std::time::Duration;
 
+    use axum::body::Body;
     use axum::extract::Query;
+    use axum::http::{header, Request, StatusCode};
+    use axum::response::Response;
     use axum::routing::get;
-    use axum::Router;
+    use axum::{Router, ServiceExt};
     use frevo_auth::{issue_token, COOKIE_NAME};
     use serde::Deserialize;
 
-    use super::{router, AppState};
+    use super::{public_social_url, router, AppState};
 
     #[derive(Deserialize)]
     struct AccessQuery {
         #[serde(default)]
         house_handle: String,
+        #[serde(default)]
+        user_id: String,
     }
 
     async fn serve(app: Router) -> String {
@@ -323,6 +358,89 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn social_url_preserves_public_namespaces_and_query() {
+        for (path, expected) in [
+            ("/api/me", "http://social:8081/api/me"),
+            (
+                "/auth/google/../google/callback?state=a%2Fb",
+                "http://social:8081/auth/google/callback?state=a%2Fb",
+            ),
+        ] {
+            let url = public_social_url("http://social:8081/", path).unwrap();
+            assert_eq!(url.as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn social_url_rejects_paths_outside_public_namespaces_and_other_origins() {
+        for path in [
+            "/internal/house-access",
+            "/api/../internal/house-access",
+            "/auth/%2e%2E/internal/house-access",
+            "/api/..%2Finternal/house-access",
+            "/auth/..%5Cinternal/house-access",
+            "/api",
+            "/apiv2/me",
+            "//other:8081/api/me",
+            "//user:pass@social:8081/api/me",
+            "https://social:8081/api/me",
+            "http://social:8082/api/me",
+        ] {
+            assert!(
+                public_social_url("http://social:8081", path).is_none(),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn router_blocks_public_paths_that_escape_to_internal_social_routes() {
+        let unexpected_calls = Arc::new(AtomicUsize::new(0));
+        let calls = unexpected_calls.clone();
+        let social = Router::new()
+            .route("/api/me", get(|| async { StatusCode::NO_CONTENT }))
+            .fallback(move || async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                StatusCode::OK
+            });
+        let mut gateway = router(AppState {
+            social_url: serve(social).await,
+            room_http: String::new(),
+            jwt_secret: Vec::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+        });
+
+        // Envia a URI diretamente ao roteador para preservar o caminho recebido.
+        async fn request(
+            gateway: &mut impl ServiceExt<Request<Body>, Response = Response, Error = Infallible>,
+            path: &str,
+        ) -> StatusCode {
+            let req = Request::get(path).body(Body::empty()).unwrap();
+            gateway.call(req).await.unwrap().status()
+        }
+
+        assert_eq!(
+            request(&mut gateway, "/api/me").await,
+            StatusCode::NO_CONTENT
+        );
+        for path in [
+            "/api/../internal/house-access",
+            "/api/%2e%2e/internal/house-access",
+            "/api/..%2Finternal/house-access",
+        ] {
+            assert_eq!(
+                request(&mut gateway, path).await,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        assert_eq!(unexpected_calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -355,14 +473,10 @@ mod tests {
 
     #[tokio::test]
     async fn stranger_is_forbidden_before_the_socket_opens() {
-        if localhost_blocked() {
-            eprintln!("skip stranger_is_forbidden_before_the_socket_opens: TCP para 127.0.0.1 bloqueado neste ambiente");
-            return;
-        }
         let social = Router::new().route(
             "/internal/house-access",
             get(|Query(q): Query<AccessQuery>| async move {
-                let allowed = q.house_handle == "amigo";
+                let allowed = q.user_id == "u-bia" && q.house_handle == "amigo";
                 axum::Json(serde_json::json!({
                     "allowed": allowed,
                     "is_owner": false,
@@ -390,59 +504,35 @@ mod tests {
         let token = issue_token(&secret, "u-bia", "bia", "Bia", "", 3600).unwrap();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
+        let upgrade = |handle: &str| {
+            client
+                .get(format!("{gateway_url}/ws/houses/{handle}"))
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        };
 
-        let denied = get_ok(
-            &client,
-            &format!("{gateway_url}/ws/houses/estranho"),
-            &token,
-        )
-        .await;
-        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+        let denied = upgrade("estranho")
+            .header(header::COOKIE, format!("{COOKIE_NAME}={token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         let body = denied.text().await.unwrap();
         assert!(body.contains("amigos ou convidados"));
 
-        let allowed = client
-            .get(format!("{gateway_url}/ws/houses/amigo"))
-            .header("cookie", format!("{COOKIE_NAME}={token}"))
+        let allowed = upgrade("amigo")
+            .header(header::COOKIE, format!("{COOKIE_NAME}={token}"))
             .send()
             .await
             .unwrap();
-        assert_ne!(allowed.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(allowed.status(), StatusCode::SWITCHING_PROTOCOLS);
 
-        let anonymous = client
-            .get(format!("{gateway_url}/ws/houses/amigo"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(anonymous.status(), reqwest::StatusCode::UNAUTHORIZED);
-    }
-
-    async fn get_ok(client: &reqwest::Client, url: &str, token: &str) -> reqwest::Response {
-        let mut last = None;
-        for _ in 0..20 {
-            match client
-                .get(url)
-                .header("cookie", format!("{COOKIE_NAME}={token}"))
-                .send()
-                .await
-            {
-                Ok(resp) => return resp,
-                Err(err) => {
-                    last = Some(err);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }
-        }
-        panic!("gateway não respondeu: {last:?}");
-    }
-
-    fn localhost_blocked() -> bool {
-        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
-        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
-            _ => false,
-        }
+        let anonymous = upgrade("amigo").send().await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
     }
 }
