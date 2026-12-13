@@ -1,11 +1,12 @@
+use frevo_auth::config::{
+    read_env, validate_bind_addr, validate_room_auth_secret, AppEnv, ConfigError,
+};
 use std::process::ExitCode;
-use std::sync::Arc;
 
-use axum::routing::get;
-use axum::Router;
-use frevo_auth::config::{read_env, validate_bind_addr, AppEnv, ConfigError};
-use frevo_room::house::Manager;
-use frevo_room::ws::{ws, RoomState};
+struct Config {
+    addr: String,
+    room_auth_secret: Vec<u8>,
+}
 
 fn main() -> ExitCode {
     let result = load_config(read_env).and_then(run);
@@ -17,23 +18,17 @@ fn main() -> ExitCode {
 }
 
 #[tokio::main]
-async fn run(addr: String) -> Result<(), ConfigError> {
+async fn run(config: Config) -> Result<(), ConfigError> {
     tracing_subscriber::fmt().with_target(false).init();
-    let app = Router::new()
-        .route(
-            "/healthz",
-            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
-        )
-        .route("/ws/houses/{handle}", get(ws))
-        .with_state(RoomState {
-            manager: Arc::new(Manager::new()),
-        });
-
+    let Config {
+        addr,
+        room_auth_secret,
+    } = config;
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|_| ConfigError::new("ROOM_ADDR", "não foi possível escutar no endereço"))?;
     tracing::info!("room ouvindo em {addr}");
-    axum::serve(listener, app)
+    axum::serve(listener, frevo_room::router(room_auth_secret))
         .await
         .unwrap_or_else(|err| panic!("room: {err}"));
     Ok(())
@@ -41,12 +36,15 @@ async fn run(addr: String) -> Result<(), ConfigError> {
 
 fn load_config(
     lookup: impl Fn(&'static str) -> Result<Option<String>, ConfigError>,
-) -> Result<String, ConfigError> {
+) -> Result<Config, ConfigError> {
     let env = AppEnv::parse(lookup("APP_ENV")?.as_deref())?;
-    validate_bind_addr(
-        "ROOM_ADDR",
-        env.with_dev_default(lookup("ROOM_ADDR")?, "127.0.0.1:8082"),
-    )
+    Ok(Config {
+        addr: validate_bind_addr(
+            "ROOM_ADDR",
+            env.with_dev_default(lookup("ROOM_ADDR")?, "127.0.0.1:8082"),
+        )?,
+        room_auth_secret: validate_room_auth_secret(env, lookup("ROOM_AUTH_SECRET")?)?,
+    })
 }
 
 #[cfg(test)]
@@ -55,8 +53,9 @@ mod tests {
 
     #[test]
     fn dev_loads_local_address() {
-        let addr = load_config(|name| Ok((name == "APP_ENV").then(|| "dev".into()))).unwrap();
-        assert_eq!(addr, "127.0.0.1:8082");
+        let config = load_config(|name| Ok((name == "APP_ENV").then(|| "dev".into()))).unwrap();
+        assert_eq!(config.addr, "127.0.0.1:8082");
+        assert!(!config.room_auth_secret.is_empty());
     }
 
     #[test]
@@ -69,17 +68,30 @@ mod tests {
                     _ => None,
                 })
             });
-            assert_eq!(result.unwrap_err().variable, "ROOM_ADDR");
+            assert_eq!(result.err().unwrap().variable, "ROOM_ADDR");
         }
-        let addr = load_config(|name| {
+        let config = load_config(|name| {
+            Ok(match name {
+                "APP_ENV" => Some("prod".into()),
+                "ROOM_ADDR" => Some("[::1]:8082".into()),
+                "ROOM_AUTH_SECRET" => Some("x".repeat(32)),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(config.addr, "[::1]:8082");
+    }
+
+    #[test]
+    fn prod_requires_a_room_auth_secret() {
+        let result = load_config(|name| {
             Ok(match name {
                 "APP_ENV" => Some("prod".into()),
                 "ROOM_ADDR" => Some("[::1]:8082".into()),
                 _ => None,
             })
-        })
-        .unwrap();
-        assert_eq!(addr, "[::1]:8082");
+        });
+        assert_eq!(result.err().unwrap().variable, "ROOM_AUTH_SECRET");
     }
 
     #[test]
@@ -87,7 +99,8 @@ mod tests {
         for value in [None, Some("staging")] {
             assert_eq!(
                 load_config(|_| Ok(value.map(str::to_owned)))
-                    .unwrap_err()
+                    .err()
+                    .unwrap()
                     .variable,
                 "APP_ENV"
             );
