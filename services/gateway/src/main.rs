@@ -1,3 +1,4 @@
+use std::process::ExitCode;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -7,6 +8,9 @@ use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use frevo_auth::config::{
+    read_env, validate_bind_addr, validate_secret, validate_url, AppEnv, ConfigError,
+};
 use frevo_auth::{
     encode_identity, session_from_cookie_header, verify_token, Claims, HDR_AVATAR_URL,
     HDR_DISPLAY_NAME, HDR_HANDLE, HDR_IS_OWNER, HDR_USER_ID,
@@ -25,16 +29,29 @@ struct AppState {
     http: reqwest::Client,
 }
 
+struct Config {
+    addr: String,
+    social_url: String,
+    room_http: String,
+    jwt_secret: Vec<u8>,
+}
+
+fn main() -> ExitCode {
+    let result = load_config(read_env).and_then(run);
+    if let Err(err) = result {
+        eprintln!("gateway: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
 #[tokio::main]
-async fn main() {
+async fn run(cfg: Config) -> Result<(), ConfigError> {
     tracing_subscriber::fmt().with_target(false).init();
-    let addr = env_or("GATEWAY_ADDR", "127.0.0.1:8787");
-    let social_url = env_or("SOCIAL_URL", "http://127.0.0.1:8081");
-    let room_http = env_or("ROOM_URL", "http://127.0.0.1:8082");
     let state = AppState {
-        social_url,
-        room_http,
-        jwt_secret: env_or("JWT_SECRET", "troque-este-segredo-em-producao").into_bytes(),
+        social_url: cfg.social_url,
+        room_http: cfg.room_http,
+        jwt_secret: cfg.jwt_secret,
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -42,13 +59,43 @@ async fn main() {
             .expect("cliente http"),
     };
 
-    let listener = tokio::net::TcpListener::bind(&addr)
+    let listener = tokio::net::TcpListener::bind(&cfg.addr)
         .await
-        .unwrap_or_else(|err| panic!("gateway: não foi possível escutar em {addr}: {err}"));
-    tracing::info!("gateway ouvindo em {addr}");
+        .map_err(|_| ConfigError::new("GATEWAY_ADDR", "não foi possível escutar no endereço"))?;
+    tracing::info!("gateway ouvindo em {}", cfg.addr);
     axum::serve(listener, router(state))
         .await
         .unwrap_or_else(|err| panic!("gateway: {err}"));
+    Ok(())
+}
+
+fn load_config(
+    lookup: impl Fn(&'static str) -> Result<Option<String>, ConfigError>,
+) -> Result<Config, ConfigError> {
+    let env = AppEnv::parse(lookup("APP_ENV")?.as_deref())?;
+    let jwt_secret = validate_secret(env, lookup("JWT_SECRET")?)?;
+
+    let upstream_url = |name, default| {
+        let value = env.with_dev_default(lookup(name)?, default);
+        let url = validate_url(name, value.as_deref(), reqwest::Url::parse)?;
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(ConfigError::new(
+                name,
+                "informe uma URL base sem consulta ou fragmento",
+            ));
+        }
+        Ok(String::from(url))
+    };
+
+    Ok(Config {
+        jwt_secret,
+        social_url: upstream_url("SOCIAL_URL", "http://127.0.0.1:8081")?,
+        room_http: upstream_url("ROOM_URL", "http://127.0.0.1:8082")?,
+        addr: validate_bind_addr(
+            "GATEWAY_ADDR",
+            env.with_dev_default(lookup("GATEWAY_ADDR")?, "127.0.0.1:8787"),
+        )?,
+    })
 }
 
 fn router(state: AppState) -> Router {
@@ -316,13 +363,6 @@ fn denial_reason(access: &HouseAccess) -> Option<String> {
     })
 }
 
-fn env_or(key: &str, fallback: &str) -> String {
-    std::env::var(key)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| fallback.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
@@ -341,7 +381,64 @@ mod tests {
     use frevo_auth::{issue_token, COOKIE_NAME};
     use serde::Deserialize;
 
-    use super::{public_social_url, router, AppState};
+    use super::{load_config, public_social_url, router, AppState};
+
+    #[test]
+    fn dev_loads_local_defaults() {
+        let cfg = load_config(|name| Ok((name == "APP_ENV").then(|| "dev".into()))).unwrap();
+        assert_eq!(cfg.addr, "127.0.0.1:8787");
+        assert_eq!(cfg.social_url, "http://127.0.0.1:8081/");
+        assert_eq!(cfg.room_http, "http://127.0.0.1:8082/");
+    }
+
+    #[test]
+    fn prod_requires_each_variable() {
+        let vars = [
+            ("APP_ENV", "prod"),
+            ("JWT_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("SOCIAL_URL", "http://social-http:8081"),
+            ("ROOM_URL", "https://room.test"),
+            ("GATEWAY_ADDR", "0.0.0.0:8787"),
+        ];
+        let cfg = load_config(|name| {
+            Ok(vars
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).into()))
+        })
+        .unwrap();
+        assert_eq!(cfg.social_url, "http://social-http:8081/");
+        assert_eq!(cfg.room_http, "https://room.test/");
+        assert_eq!(cfg.addr, "0.0.0.0:8787");
+        for (absent, _) in vars {
+            let result = load_config(|name| {
+                Ok(vars
+                    .iter()
+                    .find(|(key, _)| *key == name && name != absent)
+                    .map(|(_, value)| (*value).into()))
+            });
+            assert_eq!(result.err().unwrap().variable, absent);
+        }
+    }
+
+    #[test]
+    fn dev_rejects_malformed_upstream_urls_and_address() {
+        for (variable, value) in [
+            ("SOCIAL_URL", "ftp://social"),
+            ("ROOM_URL", "http://["),
+            ("ROOM_URL", "https://room.test?x=y"),
+            ("GATEWAY_ADDR", "0.0.0.0"),
+        ] {
+            let result = load_config(|name| {
+                Ok(match name {
+                    "APP_ENV" => Some("dev".into()),
+                    name if name == variable => Some(value.into()),
+                    _ => None,
+                })
+            });
+            assert_eq!(result.err().unwrap().variable, variable);
+        }
+    }
 
     #[derive(Deserialize)]
     struct AccessQuery {

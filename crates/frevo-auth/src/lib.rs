@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
+pub mod config;
 
 pub const COOKIE_NAME: &str = "frevo_session";
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;

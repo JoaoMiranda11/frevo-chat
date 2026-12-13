@@ -21,6 +21,8 @@ até 120 segundos pela prontidão dos serviços. Para usar login Google, configu
 `http://localhost:8787/auth/google/callback` como URI de retorno. Rode `make up` novamente
 após alterar o código ou a configuração. Use `make down` para encerrar a stack preservando o banco.
 
+O Docker Compose e os alvos locais `make run-social`, `make run-gateway` e `make run-room` definem `APP_ENV=dev`.
+
 ## Branches
 
 - `main`: o produto. Hoje o gateway, o social e o room são implementados em Rust.
@@ -35,7 +37,7 @@ após alterar o código ou a configuração. Use `make down` para encerrar a sta
 | Tempo real | Casa como ator, WebSocket, Redis para escala e pub/sub | [0003](docs/adr/0003-casa-como-ator-com-dono.md), [0013](docs/adr/0013-fronteira-de-confianca-gateway-room.md) |
 | Voz e vídeo | LiveKit (SFU), assinaturas controladas pelo `room` | [0004](docs/adr/0004-voz-por-aproximacao-com-livekit.md) |
 | Chat e moderação | Chat efêmero em memória; moderação no mural + denúncias | [0005](docs/adr/0005-chat-efemero.md) |
-| Banco | Postgres (CloudNativePG), um schema por serviço, outbox | [0006](docs/adr/0006-postgres-schema-por-servico-e-outbox.md) |
+| Banco | Postgres (CloudNativePG), um schema por serviço, outbox | [0006](docs/adr/0006-postgres-schema-por-servico-e-outbox.md), [0015](docs/adr/0015-migracoes-de-banco.md) |
 | Mídia | DO Spaces em produção, MinIO local (API S3) | [0007](docs/adr/0007-armazenamento-de-objetos-s3.md) |
 | Front | React + Vite + PixiJS na interface, com Tauri (Rust) previsto para o cliente desktop | [0008](docs/adr/0008-front-web-primeiro.md) |
 | Infra | DigitalOcean, Terraform, ArgoCD (repo GitOps separado), GitHub Actions | [0009](docs/adr/0009-infra-gitops-na-digitalocean.md), [0010](docs/adr/0010-onde-ficam-os-manifests.md) |

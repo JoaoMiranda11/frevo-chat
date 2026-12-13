@@ -12,6 +12,8 @@ db-up:
 db-down:
 	docker compose stop postgres
 
+run-social run-room run-gateway: export APP_ENV = dev
+
 run-social:
 	cargo run -p frevo-social
 
