@@ -23,6 +23,8 @@ interface InviteLists {
   received: Invite[];
 }
 
+const FETCH_TIMEOUT_MS = 8000;
+
 const emptyFriends: FriendLists = { incoming: [], outgoing: [], accepted: [] };
 const emptyInvites: InviteLists = { sent: [], received: [] };
 
@@ -38,42 +40,66 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
   const [invitesError, setInvitesError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const reloadSeq = useRef(0);
+  const inFlight = useRef(0);
+  const unmountSignal = useRef<AbortSignal>(new AbortController().signal);
 
-  async function loadList<T>(url: string, label: string): Promise<{ data?: T; error: string }> {
+  async function loadList<T>(url: string, label: string, signal: AbortSignal): Promise<{ data?: T; error: string }> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    const onAbort = () => controller.abort();
+    signal.addEventListener('abort', onAbort);
     try {
-      const res = await fetch(url, { credentials: 'include' });
+      const res = await fetch(url, { credentials: 'include', signal: controller.signal });
       if (!res.ok) return { error: `não foi possível carregar ${label}` };
       return { data: (await res.json()) as T, error: '' };
     } catch {
       return { error: `não foi possível carregar ${label}` };
+    } finally {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
     }
   }
 
+  // Each list is applied as soon as it settles; a newer reload invalidates older ones.
   async function reload() {
     const seq = ++reloadSeq.current;
+    const unmount = unmountSignal.current;
+    inFlight.current += 1;
     setRefreshing(true);
-    const [f, i] = await Promise.all([
-      loadList<FriendLists>('/api/friends', 'os amigos'),
-      loadList<InviteLists>('/api/invites', 'os convites'),
-    ]);
-    if (seq !== reloadSeq.current) return; // a newer reload superseded this one
-    if (f.data) setFriends({ ...emptyFriends, ...f.data });
-    if (i.data) setInvites({ ...emptyInvites, ...i.data });
-    setFriendsError(f.error);
-    setInvitesError(i.error);
-    setRefreshing(false);
+    const current = () => seq === reloadSeq.current && !unmount.aborted;
+    const friendsTask = loadList<FriendLists>('/api/friends', 'os amigos', unmount).then((f) => {
+      if (!current()) return;
+      if (f.data) setFriends({ ...emptyFriends, ...f.data });
+      setFriendsError(f.error);
+    });
+    const invitesTask = loadList<InviteLists>('/api/invites', 'os convites', unmount).then((r) => {
+      if (!current()) return;
+      if (r.data) setInvites({ ...emptyInvites, ...r.data });
+      setInvitesError(r.error);
+    });
+    await Promise.all([friendsTask, invitesTask]);
+    inFlight.current -= 1;
+    if (!unmount.aborted && inFlight.current === 0) setRefreshing(false);
+  }
+
+  // Automatic triggers (focus + visibilitychange arriving together, or a reload already running) coalesce.
+  function autoReload() {
+    if (inFlight.current > 0) return;
+    void reload();
   }
 
   useEffect(() => {
+    const controller = new AbortController();
+    unmountSignal.current = controller.signal;
     void reload();
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void reload();
+      if (document.visibilityState === 'visible') autoReload();
     };
-    const onFocus = () => void reload();
+    const onFocus = () => autoReload();
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
-      reloadSeq.current++;
+      controller.abort();
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisible);
     };

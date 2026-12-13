@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   CHAT_LOG_LIMIT,
+  SessionGuard,
+  handleFrame,
   applyServerEvent,
   emptyHouseState,
   parseServerEvent,
@@ -59,10 +61,24 @@ describe('parseServerEvent', () => {
     expect(ev).toMatchObject({ type: 'snapshot', width: 10, height: 8, capacity: 5 });
   });
 
-  it('falls back to capacity 7 when absent', () => {
-    const raw = JSON.parse(snapshotJson());
-    delete raw.max_galera;
-    expect(must(JSON.stringify(raw))).toMatchObject({ capacity: 7 });
+  it('requires house_handle and a positive integer max_galera in a snapshot', () => {
+    const noHandle = JSON.parse(snapshotJson());
+    delete noHandle.house_handle;
+    expect(parseServerEvent(JSON.stringify(noHandle))).toBeNull();
+    const noCap = JSON.parse(snapshotJson());
+    delete noCap.max_galera;
+    expect(parseServerEvent(JSON.stringify(noCap))).toBeNull();
+    expect(parseServerEvent(snapshotJson({ max_galera: 5.5 }))).toBeNull();
+    expect(parseServerEvent(snapshotJson({ max_galera: 0 }))).toBeNull();
+  });
+
+  it('requires string profile fields on avatars and integer chat timestamps', () => {
+    const { display_name: _d, ...noName } = avatar('z');
+    expect(parseServerEvent(JSON.stringify({ type: 'avatar_joined', avatar: noName }))).toBeNull();
+    expect(parseServerEvent(JSON.stringify({ type: 'avatar_joined', avatar: { ...avatar('z'), avatar_url: 3 } }))).toBeNull();
+    expect(
+      parseServerEvent('{"type":"chat","user_id":"a","handle":"h","text":"t","sent_at_unix_ms":1.5}'),
+    ).toBeNull();
   });
 
   it('rejects a snapshot with a bad avatar', () => {
@@ -141,5 +157,61 @@ describe('applyServerEvent', () => {
       error: null,
     });
     expect(state).not.toEqual(emptyHouseState());
+  });
+});
+
+describe('house switch with SessionGuard', () => {
+  const chatFrame = (text: string) =>
+    JSON.stringify({ type: 'chat', user_id: 'a', handle: 'h', text, sent_at_unix_ms: 1 });
+
+  it('empties a populated state on switch and ignores late frames of the old socket', () => {
+    const guard = new SessionGuard();
+    const oldToken = guard.begin();
+    let state = emptyHouseState();
+    for (const raw of [snapshotJson(), chatFrame('old chat')]) {
+      const r = handleFrame(guard, oldToken, state, raw);
+      expect(r).not.toBeNull();
+      state = (r as { state: typeof state }).state;
+    }
+    expect(state.avatars).toHaveLength(1);
+    expect(state.chatLog).toHaveLength(1);
+    expect(guard.isReady()).toBe(true);
+
+    // switch house: supersede synchronously and reset state
+    const newToken = guard.begin();
+    state = emptyHouseState();
+    expect(state.avatars).toEqual([]);
+    expect(state.chatLog).toEqual([]);
+    expect(guard.isReady()).toBe(false);
+
+    // late frames from the superseded socket are dropped
+    expect(handleFrame(guard, oldToken, state, chatFrame('late'))).toBeNull();
+    expect(handleFrame(guard, oldToken, state, snapshotJson())).toBeNull();
+    expect(guard.isReady()).toBe(false);
+
+    // the new socket works
+    const r = handleFrame(guard, newToken, state, snapshotJson({ house_handle: 'outra' }));
+    expect(r?.snapshot).toBe(true);
+    expect(guard.isReady()).toBe(true);
+  });
+
+  it('invalidate (logout) drops all frames and readiness', () => {
+    const guard = new SessionGuard();
+    const token = guard.begin();
+    handleFrame(guard, token, emptyHouseState(), snapshotJson());
+    guard.invalidate();
+    expect(guard.isReady()).toBe(false);
+    expect(handleFrame(guard, token, emptyHouseState(), chatFrame('x'))).toBeNull();
+  });
+
+  it('does not become ready before a snapshot and clears ready on close', () => {
+    const guard = new SessionGuard();
+    const token = guard.begin();
+    handleFrame(guard, token, emptyHouseState(), chatFrame('x'));
+    expect(guard.isReady()).toBe(false);
+    handleFrame(guard, token, emptyHouseState(), snapshotJson());
+    expect(guard.isReady()).toBe(true);
+    guard.markClosed(token);
+    expect(guard.isReady()).toBe(false);
   });
 });

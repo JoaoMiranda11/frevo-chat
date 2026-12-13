@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { HouseCanvas } from './game/HouseCanvas';
 import { PeoplePanel } from './PeoplePanel';
-import { applyServerEvent, emptyHouseState, parseServerEvent } from './wsProtocol';
+import { SessionGuard, emptyHouseState, handleFrame } from './wsProtocol';
 
 interface User {
   id: string;
@@ -29,24 +29,37 @@ export function App() {
   const [localError, setLocalError] = useState('');
   const [wsStatus, setWsStatus] = useState<'conectando' | 'conectado' | 'desconectado'>('desconectado');
   const wsRef = useRef<WebSocket | null>(null);
+  const guardRef = useRef(new SessionGuard());
+  const houseStateRef = useRef(house);
+  houseStateRef.current = house;
+  const houseHandleRef = useRef(houseHandle);
+  const navSeq = useRef(0);
 
   useEffect(() => {
+    let cancelled = false;
     fetch('/api/me', { credentials: 'include' })
       .then(async (res) => {
         if (!res.ok) return null;
         return res.json() as Promise<{ user: User; needs_onboarding: boolean }>;
       })
       .then((data) => {
-        if (data) {
+        if (data && !cancelled) {
           setUser(data.user);
           setNeedsOnboarding(data.needs_onboarding);
           setNameInput(data.user.display_name);
           if (data.user.handle) {
-            setHouseHandle(data.user.handle);
+            openHouse(data.user.handle);
           }
         }
       })
-      .finally(() => setLoading(false));
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -55,12 +68,14 @@ export function App() {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/houses/${encodeURIComponent(houseHandle)}`);
     wsRef.current = ws;
+    const guard = guardRef.current;
+    const token = guard.begin();
     setWsStatus('conectando');
-    let superseded = false;
-    let gotSnapshot = false;
 
     ws.onclose = () => {
-      if (superseded) return;
+      if (!guard.isCurrent(token)) return;
+      const wasReady = guard.isReady();
+      guard.markClosed(token);
       setWsStatus('desconectado');
       setHouse((prev) =>
         prev.error
@@ -69,24 +84,22 @@ export function App() {
               ...prev,
               error: {
                 code: 'disconnected',
-                message: gotSnapshot ? 'conexão com a casa perdida' : 'não foi possível entrar nesta casa',
+                message: wasReady ? 'conexão com a casa perdida' : 'não foi possível entrar nesta casa',
               },
             },
       );
     };
     ws.onmessage = (e) => {
-      if (superseded) return;
-      const ev = parseServerEvent(e.data);
-      if (!ev) return;
-      if (ev.type === 'snapshot') {
-        gotSnapshot = true;
-        setWsStatus('conectado');
-      }
-      setHouse((prev) => applyServerEvent(prev, ev));
+      // Compute from the latest state; stale sockets and invalid frames yield null.
+      const result = handleFrame(guard, token, houseStateRef.current, e.data);
+      if (!result) return;
+      houseStateRef.current = result.state;
+      setHouse(result.state);
+      if (result.snapshot) setWsStatus('conectado');
     };
 
     return () => {
-      superseded = true;
+      guard.invalidate();
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };
@@ -94,8 +107,14 @@ export function App() {
 
   // Starts a fresh connection attempt, clearing every piece of house state in the same transition.
   function openHouse(handle: string) {
+    guardRef.current.invalidate(); // supersede the old socket before anything else
+    navSeq.current += 1;
+    houseHandleRef.current = handle;
     setLocalError('');
-    setHouse(emptyHouseState());
+    const fresh = emptyHouseState();
+    houseStateRef.current = fresh;
+    setHouse(fresh);
+    setWsStatus('conectando');
     setHouseHandle(handle);
     setAttempt((n) => n + 1);
   }
@@ -104,10 +123,19 @@ export function App() {
     const normalized = handle.trim().toLowerCase();
     if (!normalized) return;
     setLocalError('');
-    const res = await fetch(`/api/houses/${encodeURIComponent(normalized)}/access`, {
-      credentials: 'include',
-    });
-    const data = await res.json().catch(() => ({}));
+    const seq = ++navSeq.current;
+    let res: Response;
+    let data: { error?: string; allowed?: boolean; reason?: string };
+    try {
+      res = await fetch(`/api/houses/${encodeURIComponent(normalized)}/access`, {
+        credentials: 'include',
+      });
+      data = await res.json().catch(() => ({}));
+    } catch {
+      if (seq === navSeq.current) setLocalError('não foi possível abrir a casa');
+      return;
+    }
+    if (seq !== navSeq.current) return; // a newer navigation superseded this check
     if (!res.ok) {
       setLocalError(data.error ?? 'não foi possível abrir a casa');
       return;
@@ -116,7 +144,7 @@ export function App() {
       setLocalError(data.reason || 'apenas amigos ou convidados podem entrar nesta casa');
       return;
     }
-    if (normalized === houseHandle && wsStatus !== 'desconectado') return;
+    if (normalized === houseHandleRef.current && wsRef.current && guardRef.current.isReady()) return;
     openHouse(normalized);
   }
 
@@ -147,13 +175,21 @@ export function App() {
   async function logout() {
     await fetch('/auth/logout', { method: 'POST', credentials: 'include' });
     setUser(null);
+    guardRef.current.invalidate();
+    navSeq.current += 1;
+    houseHandleRef.current = '';
     setHouse(emptyHouseState());
     setLocalError('');
     setHouseHandle('');
+    setWsStatus('desconectado');
+  }
+
+  function canSend(): boolean {
+    return wsRef.current?.readyState === WebSocket.OPEN && guardRef.current.isReady();
   }
 
   function sendMove(x: number, y: number) {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
+    if (canSend() && wsRef.current) {
       wsRef.current.send(JSON.stringify({ type: 'move', x, y }));
     }
   }
@@ -161,7 +197,7 @@ export function App() {
   function sendChat(e: FormEvent) {
     e.preventDefault();
     const text = chatText.trim();
-    if (!text || wsRef.current?.readyState !== WebSocket.OPEN) return;
+    if (!text || !canSend() || !wsRef.current) return;
     wsRef.current.send(JSON.stringify({ type: 'chat', text }));
     setChatText('');
   }

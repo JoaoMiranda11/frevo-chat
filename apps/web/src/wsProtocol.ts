@@ -49,12 +49,13 @@ function isInt(v: unknown): v is number {
 
 function toAvatar(v: unknown): Avatar | null {
   if (!isObj(v)) return null;
-  if (!isStr(v.user_id) || !isStr(v.handle) || !isInt(v.x) || !isInt(v.y)) return null;
+  if (!isStr(v.user_id) || !isStr(v.handle) || !isStr(v.display_name) || !isStr(v.avatar_url)) return null;
+  if (!isInt(v.x) || !isInt(v.y)) return null;
   return {
     user_id: v.user_id,
     handle: v.handle,
-    display_name: isStr(v.display_name) ? v.display_name : '',
-    avatar_url: isStr(v.avatar_url) ? v.avatar_url : '',
+    display_name: v.display_name,
+    avatar_url: v.avatar_url,
     x: v.x,
     y: v.y,
   };
@@ -75,10 +76,12 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
           if (!a) return null;
           avatars.push(a);
         }
-        const capacity = isInt(data.max_galera) && data.max_galera > 0 ? data.max_galera : DEFAULT_CAPACITY;
+        // The room always serializes house_handle and max_galera (services/room/src/house.rs, Event::Snapshot).
+        if (!isStr(data.house_handle) || !isInt(data.max_galera) || data.max_galera <= 0) return null;
+        const capacity = data.max_galera;
         return {
           type: 'snapshot',
-          house_handle: isStr(data.house_handle) ? data.house_handle : '',
+          house_handle: data.house_handle,
           width: data.width,
           height: data.height,
           capacity,
@@ -99,8 +102,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
         return isStr(data.user_id) &&
           isStr(data.handle) &&
           isStr(data.text) &&
-          typeof data.sent_at_unix_ms === 'number' &&
-          Number.isFinite(data.sent_at_unix_ms)
+          isInt(data.sent_at_unix_ms)
           ? {
               type: 'chat',
               user_id: data.user_id,
@@ -152,4 +154,58 @@ export function applyServerEvent(state: HouseState, ev: ServerEvent): HouseState
     case 'error':
       return { ...state, error: { code: ev.code, message: ev.message } };
   }
+}
+
+/**
+ * Identity of the current house connection. Every callback of a socket captures the token handed out by
+ * `begin()` and must check `isCurrent(token)`; `begin()`/`invalidate()` supersede older sockets synchronously.
+ * `ready` becomes true only after the current socket received its snapshot.
+ */
+export class SessionGuard {
+  private id = 0;
+  private readyId = -1;
+
+  begin(): number {
+    this.id += 1;
+    return this.id;
+  }
+
+  invalidate(): void {
+    this.id += 1;
+  }
+
+  isCurrent(token: number): boolean {
+    return token === this.id;
+  }
+
+  markReady(token: number): void {
+    if (this.isCurrent(token)) this.readyId = token;
+  }
+
+  markClosed(token: number): void {
+    if (this.readyId === token) this.readyId = -1;
+  }
+
+  /** True when the current socket has received its snapshot. */
+  isReady(): boolean {
+    return this.readyId === this.id;
+  }
+}
+
+/**
+ * Handles one raw frame from the socket identified by `token`. Returns the next state, or null when the
+ * frame must be ignored (stale socket or invalid payload).
+ */
+export function handleFrame(
+  guard: SessionGuard,
+  token: number,
+  state: HouseState,
+  raw: unknown,
+): { state: HouseState; snapshot: boolean } | null {
+  if (!guard.isCurrent(token)) return null;
+  const ev = parseServerEvent(raw);
+  if (!ev) return null;
+  const snapshot = ev.type === 'snapshot';
+  if (snapshot) guard.markReady(token);
+  return { state: applyServerEvent(state, ev), snapshot };
 }
