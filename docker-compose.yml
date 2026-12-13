@@ -17,5 +17,48 @@ services:
       timeout: 3s
       retries: 10
 
+  social:
+    build: &rust-build
+      context: .
+      dockerfile: Dockerfile.rust
+    command: frevo-social
+    environment:
+      SOCIAL_ADDR: 0.0.0.0:8081
+      DATABASE_URL: postgres://frevo:frevo@postgres:5432/frevo?sslmode=disable
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URL: ${GOOGLE_REDIRECT_URL:-http://localhost:8080/auth/google/callback}
+      WEB_ORIGIN: http://localhost:5173
+      JWT_SECRET: ${JWT_SECRET:-frevo-local-dev}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  room:
+    build: *rust-build
+    command: frevo-room
+    environment:
+      ROOM_ADDR: 0.0.0.0:8082
+
+  gateway:
+    build: *rust-build
+    command: frevo-gateway
+    environment:
+      GATEWAY_ADDR: 0.0.0.0:8080
+      SOCIAL_URL: http://social:8081
+      ROOM_URL: http://room:8082
+      JWT_SECRET: ${JWT_SECRET:-frevo-local-dev}
+    depends_on: [social, room]
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  web:
+    build: apps/web
+    environment:
+      GATEWAY_HOST: gateway:8080
+    depends_on: [gateway]
+    ports:
+      - "127.0.0.1:5173:5173"
+
 volumes:
   pgdata:

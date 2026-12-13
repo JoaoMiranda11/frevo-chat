@@ -1,11 +1,21 @@
 <!-- gerado pelo jsmd-board (projeto FREVO): não edite à mão, a próxima geração apaga a edição.
-     Mude no board (hub, #/tarefas) e rode: jsmd-board gerar --repo . --escrever -->
+     Mude no board (hub, #/tarefas) e rode: jsmd-board generate --repo . --write -->
 # TODO — frevo-chat
 
 Decisões e histórico que saíram daqui: [docs/historico-todo.md](docs/historico-todo.md)
 
 Hotel social de voz (visão e stack no [README.md](README.md), vocabulário no [GLOSSARY.md](GLOSSARY.md), decisões em
 [docs/adr/](docs/adr/)). Itens: `- [ ] P0–P3 descrição (AAAA-MM-DD)`.
+
+- [ ] P1 Reforçar fronteira gateway→room (ADR 0013): room confia em cabeçalhos sem validar JWT/segredo; se exposto, pula amizade e convite. Revisão 3745ed7 S1 (2026-12-10) (FREVO-8)
+- [ ] P3 onmessage faz JSON.parse sem try/catch (App.tsx): frame malformado lança no handler. Parse defensivo. Revisão 3745ed7 C2 (2026-12-10) (FREVO-9)
+- [ ] P2 Trocar de casa não limpa avatars nem chatLog no App.tsx: chat da casa anterior (efêmero) aparece por um instante na nova. Resetar ao mudar houseHandle. Revisão 3745ed7 C1 (2026-12-10) (FREVO-10)
+- [ ] P3 Gaps de escopo da fatia 1a: não há desfazer amizade nem expulsar visitante (glossário prevê); convite para quem já é amigo é aceito e redundante. Confirmar escopo. Revisão 3745ed7 (2026-12-10) (FREVO-11)
+- [ ] P1 Amizade pode criar linhas simétricas (A,B) e (B,A): PK (user_a,user_b) e request_friend só checa antes do INSERT (TOCTOU). Índice único least/greatest. Revisão 3745ed7 (2026-12-10) (FREVO-12)
+- [ ] P2 Testes de banco do social dão skip silencioso sem Postgres e passam verde: CI sem Postgres = falso positivo. Separar unit dos de integração. Revisão 3745ed7 (2026-12-10) (FREVO-13)
+- [ ] P1 Validar config no boot (ADR 0014): social/gateway sobem com JWT_SECRET placeholder e COOKIE_SECURE=false sem avisar. Fora de dev, falhar no boot. Revisão infra I1/I2 (2026-12-10) (FREVO-14)
+- [ ] P2 Estratégia de migração do banco (I3): social roda migrate() no boot sem lock nem versão; várias réplicas e ALTER futuros quebram. Decidir sqlx migrate+lock ou Job k8s. Revisão infra (2026-12-10) (FREVO-15)
+- [ ] P2 Containerização (I4, ADR 0009): sem Dockerfile dos serviços Rust nem do front; pré-requisito da fatia 1c/produção. Dockerfile multi-stage por serviço + front estático. Revisão infra (2026-12-10) (FREVO-16)
 
 ## Pendências novas
 
