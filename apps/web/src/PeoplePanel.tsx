@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, useEffect, useState } from 'react';
+import { FormEvent, ReactNode, useEffect, useRef, useState } from 'react';
 
 interface Person {
   handle: string;
@@ -23,6 +23,8 @@ interface InviteLists {
   received: Invite[];
 }
 
+const FETCH_TIMEOUT_MS = 8000;
+
 const emptyFriends: FriendLists = { incoming: [], outgoing: [], accepted: [] };
 const emptyInvites: InviteLists = { sent: [], received: [] };
 
@@ -34,22 +36,74 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
   const [inviteHours, setInviteHours] = useState('24');
   const [visitHandle, setVisitHandle] = useState('');
   const [error, setError] = useState('');
+  const [friendsError, setFriendsError] = useState('');
+  const [invitesError, setInvitesError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const reloadSeq = useRef(0);
+  const inFlight = useRef(0);
+  const unmountSignal = useRef<AbortSignal>(new AbortController().signal);
 
-  async function reload() {
-    const [friendsRes, invitesRes] = await Promise.all([
-      fetch('/api/friends', { credentials: 'include' }),
-      fetch('/api/invites', { credentials: 'include' }),
-    ]);
-    if (friendsRes.ok) {
-      setFriends((await friendsRes.json()) as FriendLists);
-    }
-    if (invitesRes.ok) {
-      setInvites((await invitesRes.json()) as InviteLists);
+  async function loadList<T>(url: string, label: string, signal: AbortSignal): Promise<{ data?: T; error: string }> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    const onAbort = () => controller.abort();
+    signal.addEventListener('abort', onAbort);
+    try {
+      const res = await fetch(url, { credentials: 'include', signal: controller.signal });
+      if (!res.ok) return { error: `não foi possível carregar ${label}` };
+      return { data: (await res.json()) as T, error: '' };
+    } catch {
+      return { error: `não foi possível carregar ${label}` };
+    } finally {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
     }
   }
 
-  useEffect(() => {
+  // Each list is applied as soon as it settles; a newer reload invalidates older ones.
+  async function reload() {
+    const seq = ++reloadSeq.current;
+    const unmount = unmountSignal.current;
+    inFlight.current += 1;
+    setRefreshing(true);
+    const current = () => seq === reloadSeq.current && !unmount.aborted;
+    const friendsTask = loadList<FriendLists>('/api/friends', 'os amigos', unmount).then((f) => {
+      if (!current()) return;
+      if (f.data) setFriends({ ...emptyFriends, ...f.data });
+      setFriendsError(f.error);
+    });
+    const invitesTask = loadList<InviteLists>('/api/invites', 'os convites', unmount).then((r) => {
+      if (!current()) return;
+      if (r.data) setInvites({ ...emptyInvites, ...r.data });
+      setInvitesError(r.error);
+    });
+    await Promise.all([friendsTask, invitesTask]);
+    inFlight.current -= 1;
+    if (!unmount.aborted && inFlight.current === 0) setRefreshing(false);
+  }
+
+  // Automatic triggers (focus + visibilitychange arriving together, or a reload already running) coalesce.
+  function autoReload() {
+    if (inFlight.current > 0) return;
     void reload();
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    unmountSignal.current = controller.signal;
+    void reload();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') autoReload();
+    };
+    const onFocus = () => autoReload();
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      controller.abort();
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function requestFriend(e: FormEvent) {
@@ -101,10 +155,14 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
     <aside className="people-panel">
       <section className="people-section">
         <h2>Entrar numa casa</h2>
+        <p className="muted">
+          A casa de cada pessoa tem o apelido dela. Para entrar, você precisa ser amigo ou ter um convite de quem
+          mora lá.
+        </p>
         <form className="stack" onSubmit={enterHouse}>
           <input
             className="input"
-            placeholder="apelido da casa"
+            placeholder="apelido de quem mora na casa"
             value={visitHandle}
             onChange={(e) => setVisitHandle(e.target.value)}
           />
@@ -117,7 +175,14 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
       {error && <div className="error-text">{error}</div>}
 
       <section className="people-section">
+        <button className="btn btn-ghost btn-small" type="button" onClick={() => void reload()} disabled={refreshing}>
+          {refreshing ? 'Atualizando...' : 'Atualizar'}
+        </button>
+      </section>
+
+      <section className="people-section">
         <h2>Amigos</h2>
+        {friendsError && <div className="error-text">{friendsError}</div>}
         <form className="stack" onSubmit={requestFriend}>
           <input
             className="input"
@@ -180,6 +245,7 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
 
       <section className="people-section">
         <h2>Convites</h2>
+        {invitesError && <div className="error-text">{invitesError}</div>}
         <form className="stack" onSubmit={createInvite}>
           <input
             className="input"
@@ -200,7 +266,10 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
             Convidar
           </button>
         </form>
-        <p className="muted">O prazo é em horas, de 1 a 168. O padrão é 24.</p>
+        <p className="muted">
+          Convide pelo apelido para a pessoa entrar na sua casa sem ser amiga. O prazo é em horas, de 1 a 168. O
+          padrão é 24.
+        </p>
         {invites.sent.length === 0 ? (
           <p className="muted">Nenhum convite enviado.</p>
         ) : (
