@@ -23,8 +23,23 @@ após alterar o código ou a configuração. Use `make down` para encerrar a sta
 
 O Docker Compose e os alvos locais `make run-social`, `make run-gateway` e `make run-room` definem `APP_ENV=dev`.
 
-`make test` roda os testes unitários. `make test-integration` exige Postgres e usa o banco local de desenvolvimento por padrão.
-Defina `TEST_DATABASE_ADMIN_URL` para usar outra conexão com permissão para criar e remover bancos de teste.
+- `make test`: testes unitários do Rust.
+- `make test-integration`: exige Postgres e usa o banco local de desenvolvimento por padrão.
+  Defina `TEST_DATABASE_ADMIN_URL` para usar outra conexão com permissão para criar e remover bancos de teste.
+- `make test-web`: testes do frontend.
+
+### Validar sem credenciais do Google
+
+Para testar o fluxo de visita sem login Google, semeie dois usuários de desenvolvimento:
+
+1. `make up`.
+2. `make dev-session`. Imprime uma linha `NOME<TAB>frevo_session=<jwt>` para "Ana (dev)" e "Bia (dev)".
+   Só roda com `APP_ENV=dev` (o alvo já define), usa o Postgres do compose e o `JWT_SECRET` exportado
+   (ou o padrão do compose). Pode rodar de novo: os usuários e apelidos já escolhidos são preservados.
+3. Abra dois perfis de navegador em http://localhost:5173, um para cada usuário.
+4. Em cada perfil, crie o cookie `frevo_session` (domínio `localhost`, caminho `/`) com o valor impresso,
+   pelas ferramentas de desenvolvedor, e recarregue a página. O onboarding pede o apelido; depois dele o app
+   reemite o cookie com o apelido.
 
 ## Branches
 
