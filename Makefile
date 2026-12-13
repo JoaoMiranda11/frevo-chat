@@ -1,4 +1,4 @@
-.PHONY: up down db-up db-down run-social run-room run-gateway run-web test build
+.PHONY: up down db-up db-down run-social run-room run-gateway run-web test test-integration build
 
 up:
 	docker compose up --build -d --wait --wait-timeout 120
@@ -28,6 +28,9 @@ run-web:
 
 test:
 	cargo test --workspace
+
+test-integration:
+	cargo test --workspace -- --ignored
 
 build:
 	cargo build --workspace

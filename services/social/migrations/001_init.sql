@@ -18,6 +18,43 @@ CREATE TABLE IF NOT EXISTS social.friendships (
     PRIMARY KEY (user_a, user_b)
 );
 
+DO $$
+BEGIN
+    IF to_regclass('social.friendships_pair_unique') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'social.friendships'::regclass
+          AND conname = 'friendships_distinct_users'
+    ) THEN
+        RETURN;
+    END IF;
+
+    -- Impede novas linhas inválidas entre a limpeza e a criação das restrições.
+    LOCK TABLE social.friendships IN ACCESS EXCLUSIVE MODE;
+
+    IF to_regclass('social.friendships_pair_unique') IS NULL THEN
+        DELETE FROM social.friendships AS discarded
+        USING social.friendships AS kept
+        WHERE discarded.user_a = kept.user_b
+          AND discarded.user_b = kept.user_a
+          AND (kept.status <> 'accepted', kept.created_at, kept.user_a)
+            < (discarded.status <> 'accepted', discarded.created_at, discarded.user_a);
+
+        CREATE UNIQUE INDEX IF NOT EXISTS friendships_pair_unique ON social.friendships
+            (LEAST(user_a, user_b), GREATEST(user_a, user_b));
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'social.friendships'::regclass
+          AND conname = 'friendships_distinct_users'
+    ) THEN
+        DELETE FROM social.friendships WHERE user_a = user_b;
+        ALTER TABLE social.friendships ADD CONSTRAINT friendships_distinct_users
+            CHECK (user_a <> user_b);
+    END IF;
+END;
+$$;
+
 CREATE TABLE IF NOT EXISTS social.house_invites (
     house_owner_id UUID NOT NULL REFERENCES social.users(id) ON DELETE CASCADE,
     invited_user_id UUID NOT NULL REFERENCES social.users(id) ON DELETE CASCADE,
