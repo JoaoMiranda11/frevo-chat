@@ -16,6 +16,9 @@ Hotel social de voz (visão e stack no [README.md](README.md), vocabulário no [
 - [ ] P1 Validar config no boot (ADR 0014): social/gateway sobem com JWT_SECRET placeholder e COOKIE_SECURE=false sem avisar. Fora de dev, falhar no boot. Revisão infra I1/I2 (2026-12-10) (FREVO-14)
 - [ ] P2 Estratégia de migração do banco (I3): social roda migrate() no boot sem lock nem versão; várias réplicas e ALTER futuros quebram. Decidir sqlx migrate+lock ou Job k8s. Revisão infra (2026-12-10) (FREVO-15)
 - [ ] P2 Containerização (I4, ADR 0009): sem Dockerfile dos serviços Rust nem do front; pré-requisito da fatia 1c/produção. Dockerfile multi-stage por serviço + front estático. Revisão infra (2026-12-10) (FREVO-16)
+- [ ] P2 Cookie de sessão emitido antes do onboarding fica sem apelido: outro navegador logado antes de escolher o apelido recebe 403 no WebSocket da própria casa até refazer o login. /api/me deveria reemitir o cookie quando o apelido do token difere do banco. Achado na validação de dois navegadores (2026-12-13) (FREVO-17)
+- [ ] P2 Keepalive do WebSocket (ping/pong com prazo) no room e no gateway: conexão que some sem fechar segura uma das 7 vagas até o timeout do TCP. Revisão do PR feat/room-boundary (2026-12-13) (FREVO-18)
+- [ ] P3 Limite de taxa para move/chat por conexão no room: um cliente inundando a fila do ator atrasa entrada e saída dos outros. Revisão do PR feat/room-boundary (2026-12-13) (FREVO-19)
 
 ## Pendências novas
 
