@@ -9,11 +9,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use frevo_auth::config::{
-    read_env, validate_bind_addr, validate_secret, validate_url, AppEnv, ConfigError,
+    read_env, validate_bind_addr, validate_room_auth_secret, validate_secret, validate_url, AppEnv,
+    ConfigError,
 };
 use frevo_auth::{
-    encode_identity, session_from_cookie_header, verify_token, Claims, HDR_AVATAR_URL,
-    HDR_DISPLAY_NAME, HDR_HANDLE, HDR_IS_OWNER, HDR_USER_ID,
+    encode_identity, issue_room_token, normalize_house_handle, session_from_cookie_header,
+    verify_token, HDR_ROOM_TOKEN,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -26,6 +27,9 @@ struct AppState {
     social_url: String,
     room_http: String,
     jwt_secret: Vec<u8>,
+    room_auth_secret: Vec<u8>,
+    room_connect_timeout: Duration,
+    house_access_timeout: Duration,
     http: reqwest::Client,
 }
 
@@ -34,6 +38,7 @@ struct Config {
     social_url: String,
     room_http: String,
     jwt_secret: Vec<u8>,
+    room_auth_secret: Vec<u8>,
 }
 
 fn main() -> ExitCode {
@@ -52,6 +57,9 @@ async fn run(cfg: Config) -> Result<(), ConfigError> {
         social_url: cfg.social_url,
         room_http: cfg.room_http,
         jwt_secret: cfg.jwt_secret,
+        room_auth_secret: cfg.room_auth_secret,
+        room_connect_timeout: Duration::from_secs(5),
+        house_access_timeout: Duration::from_secs(5),
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -73,7 +81,17 @@ fn load_config(
     lookup: impl Fn(&'static str) -> Result<Option<String>, ConfigError>,
 ) -> Result<Config, ConfigError> {
     let env = AppEnv::parse(lookup("APP_ENV")?.as_deref())?;
-    let jwt_secret = validate_secret(env, lookup("JWT_SECRET")?)?;
+    let jwt_secret = String::from_utf8(validate_secret(env, lookup("JWT_SECRET")?)?)
+        .expect("segredo de sessão em UTF-8");
+    let room_auth_secret =
+        String::from_utf8(validate_room_auth_secret(env, lookup("ROOM_AUTH_SECRET")?)?)
+            .expect("segredo de admissão em UTF-8");
+    if room_auth_secret.trim() == jwt_secret.trim() {
+        return Err(ConfigError::new(
+            "ROOM_AUTH_SECRET",
+            "use um segredo diferente de JWT_SECRET",
+        ));
+    }
 
     let upstream_url = |name, default| {
         let value = env.with_dev_default(lookup(name)?, default);
@@ -88,7 +106,8 @@ fn load_config(
     };
 
     Ok(Config {
-        jwt_secret,
+        jwt_secret: jwt_secret.into_bytes(),
+        room_auth_secret: room_auth_secret.into_bytes(),
         social_url: upstream_url("SOCIAL_URL", "http://127.0.0.1:8081")?,
         room_http: upstream_url("ROOM_URL", "http://127.0.0.1:8082")?,
         addr: validate_bind_addr(
@@ -165,7 +184,13 @@ async fn proxy_social(State(state): State<AppState>, req: Request<Body>) -> Resp
             out.append(header::SET_COOKIE, value);
         }
     }
-    let bytes = upstream.bytes().await.unwrap_or_default();
+    let bytes = match upstream.bytes().await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!("gateway: erro ao ler resposta do social: {err}");
+            return (StatusCode::BAD_GATEWAY, "erro ao ler resposta do social").into_response();
+        }
+    };
     (status, out, bytes).into_response()
 }
 
@@ -217,6 +242,10 @@ async fn proxy_ws(
             .into_response();
     }
 
+    let handle = normalize_house_handle(&handle);
+    if handle.is_empty() {
+        return (StatusCode::BAD_REQUEST, "informe o apelido da casa").into_response();
+    }
     let access = match check_house_access(&state, &claims.uid, &handle).await {
         Ok(access) => access,
         Err(err) => {
@@ -227,36 +256,55 @@ async fn proxy_ws(
     if let Some(reason) = denial_reason(&access) {
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
+    let room_token =
+        match issue_room_token(&state.room_auth_secret, &claims, &handle, access.is_owner) {
+            Ok(token) => token,
+            Err(_) => {
+                tracing::warn!("gateway: erro ao emitir autorização de entrada na casa");
+                return (StatusCode::BAD_GATEWAY, "erro ao autorizar entrada na casa")
+                    .into_response();
+            }
+        };
 
     let room_url = format!(
         "{}/ws/houses/{}",
         to_ws_base(&state.room_http),
-        urlencoding_path(&handle)
+        encode_identity(&handle)
     );
-    ws.on_upgrade(move |socket| bridge(socket, room_url, claims, access.is_owner))
+    ws.on_upgrade(move |socket| bridge(socket, room_url, room_token, state.room_connect_timeout))
         .into_response()
 }
 
-async fn bridge(socket: WebSocket, room_url: String, claims: Claims, is_owner: bool) {
-    let mut request = match room_url.into_client_request() {
-        Ok(request) => request,
-        Err(_) => return,
+async fn bridge(
+    mut socket: WebSocket,
+    room_url: String,
+    room_token: String,
+    connect_timeout: Duration,
+) {
+    let connect = async {
+        let mut request = room_url
+            .into_client_request()
+            .map_err(|err| err.to_string())?;
+        let mut token = HeaderValue::from_str(&room_token).map_err(|err| err.to_string())?;
+        token.set_sensitive(true);
+        request.headers_mut().insert(HDR_ROOM_TOKEN, token);
+        connect_async(request).await.map_err(|err| err.to_string())
     };
-    let headers = request.headers_mut();
-    insert_identity(headers, HDR_USER_ID, &claims.uid);
-    insert_identity(headers, HDR_HANDLE, &claims.handle);
-    insert_identity(headers, HDR_DISPLAY_NAME, &claims.name);
-    insert_identity(headers, HDR_AVATAR_URL, &claims.avatar_url);
-    if is_owner {
-        if let Ok(value) = HeaderValue::from_str("true") {
-            headers.insert(HDR_IS_OWNER, value);
-        }
-    }
-
-    let upstream = match connect_async(request).await {
+    let upstream = tokio::time::timeout(connect_timeout, connect)
+        .await
+        .map_err(|_| "tempo esgotado".to_owned())
+        .and_then(|result| result);
+    let upstream = match upstream {
         Ok((upstream, _)) => upstream,
         Err(err) => {
-            tracing::warn!("gateway: room recusou o websocket: {err}");
+            tracing::warn!("gateway: erro ao conectar ao room: {err}");
+            let error = serde_json::json!({
+                "type": "error",
+                "code": "room_unavailable",
+                "message": "casa indisponível no momento",
+            });
+            let _ = socket.send(Message::Text(error.to_string().into())).await;
+            let _ = socket.send(Message::Close(None)).await;
             return;
         }
     };
@@ -283,7 +331,11 @@ async fn bridge(socket: WebSocket, room_url: String, claims: Claims, is_owner: b
                             break;
                         }
                     }
-                    Some(Ok(UpstreamMessage::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(UpstreamMessage::Close(_))) => {
+                        let _ = client_sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                    None | Some(Err(_)) => break,
                     _ => {}
                 }
             }
@@ -305,28 +357,15 @@ async fn check_house_access(
     let resp = state
         .http
         .get(url)
-        .timeout(Duration::from_secs(5))
+        .timeout(state.house_access_timeout)
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    if resp.status() != reqwest::StatusCode::OK {
-        return Ok(HouseAccess {
-            allowed: false,
-            is_owner: false,
-            reason: "acesso negado".into(),
-        });
+    // O social informa recusas e casas inexistentes no JSON de uma resposta 200.
+    if resp.status() != StatusCode::OK {
+        return Err(format!("social respondeu HTTP {}", resp.status()));
     }
     resp.json().await.map_err(|e| e.to_string())
-}
-
-fn insert_identity(headers: &mut HeaderMap, name: &'static str, value: &str) {
-    if value.is_empty() {
-        return;
-    }
-    let encoded = encode_identity(value);
-    if let Ok(value) = HeaderValue::from_str(&encoded) {
-        headers.insert(name, value);
-    }
 }
 
 fn to_ws_base(http_base: &str) -> String {
@@ -338,10 +377,6 @@ fn to_ws_base(http_base: &str) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-fn urlencoding_path(value: &str) -> String {
-    encode_identity(value)
 }
 
 #[derive(Deserialize)]
@@ -373,15 +408,32 @@ mod tests {
     use std::time::Duration;
 
     use axum::body::Body;
-    use axum::extract::Query;
-    use axum::http::{header, Request, StatusCode};
+    use axum::extract::{Query, WebSocketUpgrade};
+    use axum::http::{header, HeaderMap, Request, StatusCode};
     use axum::response::Response;
     use axum::routing::get;
     use axum::{Router, ServiceExt};
-    use frevo_auth::{issue_token, COOKIE_NAME};
+    use frevo_auth::{
+        issue_token, verify_room_token, COOKIE_NAME, HDR_AVATAR_URL, HDR_DISPLAY_NAME, HDR_HANDLE,
+        HDR_IS_OWNER, HDR_ROOM_TOKEN, HDR_USER_ID,
+    };
+    use futures_util::StreamExt;
     use serde::Deserialize;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest, handshake::client::Request as BrowserRequest, Error, Message,
+    };
+    use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
     use super::{load_config, public_social_url, router, AppState};
+
+    const JWT_SECRET: &[u8] = b"sessao-de-teste-do-gateway";
+    const ROOM_SECRET: &[u8] = b"autorizacao-de-teste-do-room";
+    const TEST_UPSTREAM_TIMEOUT: Duration = Duration::from_millis(200);
+    type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
     #[test]
     fn dev_loads_local_defaults() {
@@ -389,6 +441,7 @@ mod tests {
         assert_eq!(cfg.addr, "127.0.0.1:8787");
         assert_eq!(cfg.social_url, "http://127.0.0.1:8081/");
         assert_eq!(cfg.room_http, "http://127.0.0.1:8082/");
+        assert_ne!(cfg.room_auth_secret, cfg.jwt_secret);
     }
 
     #[test]
@@ -396,6 +449,7 @@ mod tests {
         let vars = [
             ("APP_ENV", "prod"),
             ("JWT_SECRET", "0123456789abcdef0123456789abcdef"),
+            ("ROOM_AUTH_SECRET", "abcdef0123456789abcdef0123456789"),
             ("SOCIAL_URL", "http://social-http:8081"),
             ("ROOM_URL", "https://room.test"),
             ("GATEWAY_ADDR", "0.0.0.0:8787"),
@@ -418,6 +472,29 @@ mod tests {
                     .map(|(_, value)| (*value).into()))
             });
             assert_eq!(result.err().unwrap().variable, absent);
+        }
+    }
+
+    #[test]
+    fn room_auth_secret_must_differ_from_jwt_secret() {
+        for (jwt_secret, room_secret) in [
+            ("segredo-compartilhado", "segredo-compartilhado"),
+            (" segredo-compartilhado", "segredo-compartilhado\t"),
+        ] {
+            let result = load_config(|name| {
+                Ok(match name {
+                    "APP_ENV" => Some("dev".into()),
+                    "JWT_SECRET" => Some(jwt_secret.into()),
+                    "ROOM_AUTH_SECRET" => Some(room_secret.into()),
+                    _ => None,
+                })
+            });
+            let err = result.err().unwrap();
+            assert_eq!(err.variable, "ROOM_AUTH_SECRET");
+            assert_eq!(
+                err.to_string(),
+                "ROOM_AUTH_SECRET: use um segredo diferente de JWT_SECRET"
+            );
         }
     }
 
@@ -455,6 +532,81 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    async fn serve_gateway(social_url: String, room_http: String) -> String {
+        serve(router(AppState {
+            social_url,
+            room_http,
+            jwt_secret: JWT_SECRET.to_vec(),
+            room_auth_secret: ROOM_SECRET.to_vec(),
+            room_connect_timeout: TEST_UPSTREAM_TIMEOUT,
+            house_access_timeout: TEST_UPSTREAM_TIMEOUT,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap(),
+        }))
+        .await
+    }
+
+    async fn authorized_social() -> String {
+        serve(Router::new().route(
+            "/internal/house-access",
+            get(|Query(q): Query<AccessQuery>| async move {
+                assert_eq!(q.user_id, "u-bia");
+                assert_eq!(q.house_handle, "bia");
+                axum::Json(json!({"allowed": true, "is_owner": true}))
+            }),
+        ))
+        .await
+    }
+
+    fn browser_request(gateway_url: &str, house: &str) -> BrowserRequest {
+        let url = format!(
+            "ws://{}/ws/houses/{house}",
+            gateway_url.strip_prefix("http://").unwrap()
+        );
+        let mut request = url.into_client_request().unwrap();
+        let token = issue_token(JWT_SECRET, "u-bia", "bia", "Bia", "/bia.png", 60).unwrap();
+        request.headers_mut().insert(
+            header::COOKIE,
+            format!("{COOKIE_NAME}={token}").parse().unwrap(),
+        );
+        request
+    }
+
+    async fn browser_socket(request: BrowserRequest) -> Socket {
+        let (socket, response) = timeout(Duration::from_secs(2), connect_async(request))
+            .await
+            .expect("timeout aguardando upgrade do gateway")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        socket
+    }
+
+    async fn browser_frame(socket: &mut Socket) -> Message {
+        timeout(Duration::from_secs(8), socket.next())
+            .await
+            .expect("timeout aguardando quadro do gateway")
+            .expect("gateway encerrou sem enviar quadro")
+            .unwrap()
+    }
+
+    async fn assert_access_outage(social_url: String) {
+        let gateway_url = serve_gateway(social_url, String::new()).await;
+        let err = timeout(
+            Duration::from_secs(8),
+            connect_async(browser_request(&gateway_url, "bia")),
+        )
+        .await
+        .expect("timeout aguardando resposta do gateway")
+        .unwrap_err();
+        let Error::Http(response) = err else {
+            panic!("esperava uma resposta HTTP do gateway: {err}");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[test]
@@ -507,6 +659,9 @@ mod tests {
             social_url: serve(social).await,
             room_http: String::new(),
             jwt_secret: Vec::new(),
+            room_auth_secret: Vec::new(),
+            room_connect_timeout: TEST_UPSTREAM_TIMEOUT,
+            house_access_timeout: TEST_UPSTREAM_TIMEOUT,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
                 .build()
@@ -591,6 +746,9 @@ mod tests {
             social_url,
             room_http: "http://127.0.0.1:9".into(),
             jwt_secret: secret.clone(),
+            room_auth_secret: ROOM_SECRET.to_vec(),
+            room_connect_timeout: TEST_UPSTREAM_TIMEOUT,
+            house_access_timeout: TEST_UPSTREAM_TIMEOUT,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(2))
@@ -631,5 +789,159 @@ mod tests {
 
         let anonymous = upgrade("amigo").send().await.unwrap();
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn social_internal_error_or_invalid_json_is_a_bad_gateway() {
+        for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK] {
+            let social = Router::new().route(
+                "/internal/house-access",
+                get(move || async move { (status, "resposta sem decisão de acesso") }),
+            );
+            assert_access_outage(serve(social).await).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn social_transport_error_is_a_bad_gateway() {
+        let social = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", social.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (socket, _) = social.accept().await.unwrap();
+            drop(socket);
+        });
+        assert_access_outage(url).await;
+    }
+
+    #[tokio::test]
+    async fn social_timeout_is_a_bad_gateway() {
+        let social = Router::new().route(
+            "/internal/house-access",
+            get(std::future::pending::<StatusCode>),
+        );
+        assert_access_outage(serve(social).await).await;
+    }
+
+    #[tokio::test]
+    async fn truncated_social_response_body_is_a_bad_gateway() {
+        let social = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let social_url = format!("http://{}", social.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (socket, _) = social.accept().await.unwrap();
+            let mut request = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                assert!(request.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut socket = request.into_inner();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ncurto")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let gateway_url = serve_gateway(social_url, String::new()).await;
+        let response = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(format!("{gateway_url}/api/me"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.text().await.unwrap(),
+            "erro ao ler resposta do social"
+        );
+    }
+
+    #[tokio::test]
+    async fn room_receives_only_signed_admission_and_gateway_forwards_close() {
+        const FORGED_TOKEN: &str = "token-forjado-pelo-cliente";
+        let room = Router::new().route(
+            "/ws/houses/bia",
+            get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                for name in [
+                    HDR_USER_ID,
+                    HDR_HANDLE,
+                    HDR_DISPLAY_NAME,
+                    HDR_AVATAR_URL,
+                    HDR_IS_OWNER,
+                ] {
+                    assert!(!headers.contains_key(name));
+                }
+                assert!(!headers.contains_key(header::COOKIE));
+                assert_eq!(headers.get_all(HDR_ROOM_TOKEN).iter().count(), 1);
+                let token = headers[HDR_ROOM_TOKEN].to_str().unwrap();
+                assert_ne!(token, FORGED_TOKEN);
+                let claims = verify_room_token(ROOM_SECRET, token, "bia").unwrap();
+                assert_eq!(claims.uid, "u-bia");
+                assert_eq!(claims.handle, "bia");
+                assert_eq!(claims.name, "Bia");
+                assert_eq!(claims.avatar_url, "/bia.png");
+                assert_eq!(claims.house_handle, "bia");
+                assert!(claims.is_owner);
+                ws.on_upgrade(|mut socket| async move {
+                    socket
+                        .send(super::Message::Text(
+                            json!({"type": "snapshot"}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    socket.send(super::Message::Close(None)).await.unwrap();
+                })
+            }),
+        );
+        let gateway_url = serve_gateway(authorized_social().await, serve(room).await).await;
+        let mut request = browser_request(&gateway_url, "%20BiA%20");
+        for (name, value) in [
+            (HDR_USER_ID, "u-forjado"),
+            (HDR_HANDLE, "apelido-forjado"),
+            (HDR_IS_OWNER, "false"),
+            (HDR_ROOM_TOKEN, FORGED_TOKEN),
+        ] {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+        let mut socket = browser_socket(request).await;
+        let frame = browser_frame(&mut socket).await;
+        let snapshot: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(snapshot["type"], "snapshot");
+        assert!(matches!(
+            browser_frame(&mut socket).await,
+            Message::Close(_)
+        ));
+    }
+
+    async fn assert_room_unavailable(room_url: String) {
+        let gateway_url = serve_gateway(authorized_social().await, room_url).await;
+        let mut socket = browser_socket(browser_request(&gateway_url, "%20BiA%20")).await;
+        let frame = browser_frame(&mut socket).await;
+        let error: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["code"], "room_unavailable");
+        assert!(error["message"].is_string());
+        assert!(matches!(
+            browser_frame(&mut socket).await,
+            Message::Close(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn room_rejection_sends_an_error_and_closes_the_socket() {
+        let room = Router::new().route(
+            "/ws/houses/bia",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        assert_room_unavailable(serve(room).await).await;
+    }
+
+    #[tokio::test]
+    async fn room_timeout_sends_an_error_and_closes_the_socket() {
+        let room = Router::new().route("/ws/houses/bia", get(std::future::pending::<StatusCode>));
+        assert_room_unavailable(serve(room).await).await;
     }
 }

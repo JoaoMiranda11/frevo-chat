@@ -2,7 +2,8 @@ use std::fmt;
 use std::net::SocketAddr;
 
 const DEV_JWT_SECRET: &str = "troque-este-segredo-em-producao";
-const JWT_PLACEHOLDERS: [&str; 2] = [DEV_JWT_SECRET, "frevo-local-dev"];
+const DEV_ROOM_AUTH_SECRET: &str = "frevo-room-local-dev";
+const SECRET_PLACEHOLDERS: [&str; 3] = [DEV_JWT_SECRET, "frevo-local-dev", DEV_ROOM_AUTH_SECRET];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppEnv {
@@ -68,11 +69,28 @@ pub fn require_non_empty<'a>(
 }
 
 pub fn validate_secret(env: AppEnv, value: Option<String>) -> Result<Vec<u8>, ConfigError> {
-    let value = env.with_dev_default(value, DEV_JWT_SECRET);
-    let secret = require_non_empty("JWT_SECRET", value.as_deref())?;
-    if env == AppEnv::Prod && (JWT_PLACEHOLDERS.contains(&secret) || secret.len() < 32) {
+    validate_shared_secret(env, "JWT_SECRET", value, DEV_JWT_SECRET)
+}
+
+pub fn validate_room_auth_secret(
+    env: AppEnv,
+    value: Option<String>,
+) -> Result<Vec<u8>, ConfigError> {
+    validate_shared_secret(env, "ROOM_AUTH_SECRET", value, DEV_ROOM_AUTH_SECRET)
+}
+
+fn validate_shared_secret(
+    env: AppEnv,
+    variable: &'static str,
+    value: Option<String>,
+    dev_default: &str,
+) -> Result<Vec<u8>, ConfigError> {
+    let value = env.with_dev_default(value, dev_default);
+    let secret = require_non_empty(variable, value.as_deref())?;
+    let trimmed = secret.trim();
+    if env == AppEnv::Prod && (SECRET_PLACEHOLDERS.contains(&trimmed) || trimmed.len() < 32) {
         return Err(ConfigError::new(
-            "JWT_SECRET",
+            variable,
             "use um segredo de pelo menos 32 bytes diferente dos valores de desenvolvimento",
         ));
     }
@@ -199,6 +217,35 @@ mod tests {
         let secret = "é".repeat(16);
         assert_eq!(
             validate_secret(AppEnv::Prod, Some(secret.clone())).unwrap(),
+            secret.as_bytes()
+        );
+    }
+
+    #[test]
+    fn room_auth_secret_has_its_own_dev_default_and_prod_validation() {
+        assert_eq!(
+            validate_room_auth_secret(AppEnv::Dev, None).unwrap(),
+            DEV_ROOM_AUTH_SECRET.as_bytes()
+        );
+        let padded_placeholder = format!("        {DEV_ROOM_AUTH_SECRET}        ");
+        let padded_short_secret = format!("{}ab", " ".repeat(30));
+        for value in [
+            None,
+            Some(""),
+            Some(DEV_ROOM_AUTH_SECRET),
+            Some(&padded_placeholder),
+            Some(&padded_short_secret),
+        ] {
+            assert_eq!(
+                validate_room_auth_secret(AppEnv::Prod, value.map(str::to_owned))
+                    .unwrap_err()
+                    .variable,
+                "ROOM_AUTH_SECRET"
+            );
+        }
+        let secret = format!(" {}\t", "x".repeat(32));
+        assert_eq!(
+            validate_room_auth_secret(AppEnv::Prod, Some(secret.clone())).unwrap(),
             secret.as_bytes()
         );
     }

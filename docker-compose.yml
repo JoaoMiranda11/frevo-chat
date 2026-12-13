@@ -57,6 +57,7 @@ services:
     environment:
       APP_ENV: dev
       ROOM_ADDR: 0.0.0.0:8082
+      ROOM_AUTH_SECRET: ${ROOM_AUTH_SECRET:-frevo-room-local-dev}
     networks: [room-backend]
     healthcheck:
       <<: *healthcheck
@@ -72,6 +73,7 @@ services:
       SOCIAL_URL: http://social-http:8081
       ROOM_URL: http://room:8082
       JWT_SECRET: ${JWT_SECRET:-frevo-local-dev}
+      ROOM_AUTH_SECRET: ${ROOM_AUTH_SECRET:-frevo-room-local-dev}
     depends_on:
       social:
         condition: service_healthy
