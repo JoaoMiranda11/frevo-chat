@@ -180,7 +180,7 @@ Números aproximados, a refinar por tarefa na execução.
 
 | Medida | Valor |
 |---|---|
-| PRs | 27 (9 P, 17 M, 1 G) |
+| PRs | 28 (9 P, 18 M, 1 G) |
 | Trabalho de agente somado | cerca de 30 horas |
 | Calendário, com quatro trilhas e as paradas de aprovação | 6 a 9 dias |
 | Tokens, somando escrita, revisão e testes | 25 a 35 milhões |
