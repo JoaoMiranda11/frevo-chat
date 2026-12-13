@@ -155,10 +155,14 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
     <aside className="people-panel">
       <section className="people-section">
         <h2>Entrar numa casa</h2>
+        <p className="muted">
+          A casa de cada pessoa tem o apelido dela. Para entrar, você precisa ser amigo ou ter um convite de quem
+          mora lá.
+        </p>
         <form className="stack" onSubmit={enterHouse}>
           <input
             className="input"
-            placeholder="apelido da casa"
+            placeholder="apelido de quem mora na casa"
             value={visitHandle}
             onChange={(e) => setVisitHandle(e.target.value)}
           />
@@ -262,7 +266,10 @@ export function PeoplePanel({ onEnter }: { onEnter: (handle: string) => void }) 
             Convidar
           </button>
         </form>
-        <p className="muted">O prazo é em horas, de 1 a 168. O padrão é 24.</p>
+        <p className="muted">
+          Convide pelo apelido para a pessoa entrar na sua casa sem ser amiga. O prazo é em horas, de 1 a 168. O
+          padrão é 24.
+        </p>
         {invites.sent.length === 0 ? (
           <p className="muted">Nenhum convite enviado.</p>
         ) : (
