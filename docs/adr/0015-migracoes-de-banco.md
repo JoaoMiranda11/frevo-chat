@@ -31,7 +31,11 @@ tabela `_sqlx_migrations` do próprio `sqlx`.
 Regras:
 
 - **Um ledger por schema de serviço:** coerente com a ADR 0006 (um schema e um usuário por serviço), cada serviço
-  mantém sua própria `_sqlx_migrations` dentro do seu schema, sem compartilhar histórico no schema `public`.
+  mantém sua própria `_sqlx_migrations` dentro do seu schema, sem compartilhar histórico no schema `public`. O
+  `sqlx` cria essa tabela sem nome de schema, então a conexão de migração precisa fixar o `search_path` no schema do
+  serviço (ou o usuário do serviço ter esse `search_path` por padrão); sem isso, todos os serviços gravariam em
+  `public._sqlx_migrations`. O advisory lock do `sqlx` é por banco, não por schema: migrações de serviços diferentes
+  no mesmo banco rodam em fila, o que é inofensivo.
 - **Desenvolvimento local (Compose):** o serviço continua aplicando as migrações no boot. A execução concorrente é
   serializada pelo lock que o `sqlx` adquire automaticamente (Postgres advisory lock).
 - **Kubernetes:** as migrações rodam em um Job pré-deploy (hook `PreSync` do ArgoCD, conforme a ADR 0009), usando a
