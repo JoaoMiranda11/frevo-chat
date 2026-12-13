@@ -1,6 +1,3 @@
-mod http;
-mod store;
-
 use std::process::ExitCode;
 
 use axum::http::HeaderValue;
@@ -8,10 +5,10 @@ use frevo_auth::config::{
     parse_bool, read_env, require_non_empty, validate_bind_addr, validate_secret, validate_url,
     AppEnv, ConfigError,
 };
-use http::Config;
+use frevo_social::http::{self, Config};
+use frevo_social::store::Store;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::ConnectOptions;
-use store::Store;
 
 struct ServiceConfig {
     db_url: reqwest::Url,

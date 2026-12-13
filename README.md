@@ -23,6 +23,9 @@ após alterar o código ou a configuração. Use `make down` para encerrar a sta
 
 O Docker Compose e os alvos locais `make run-social`, `make run-gateway` e `make run-room` definem `APP_ENV=dev`.
 
+`make test` roda os testes unitários. `make test-integration` exige Postgres e usa o banco local de desenvolvimento por padrão.
+Defina `TEST_DATABASE_ADMIN_URL` para usar outra conexão com permissão para criar e remover bancos de teste.
+
 ## Branches
 
 - `main`: o produto. Hoje o gateway, o social e o room são implementados em Rust.
