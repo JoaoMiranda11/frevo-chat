@@ -1,5 +1,7 @@
 name: frevo-chat
 
+x-rust-image: &rust-image frevo-chat-rust:local
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -11,54 +13,94 @@ services:
       - "127.0.0.1:5432:5432" # só a máquina; o Postgres não fica exposto à rede local
     volumes:
       - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U frevo -d frevo"]
+    networks: [database]
+    healthcheck: &healthcheck
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "frevo", "-d", "frevo"]
       interval: 5s
       timeout: 3s
       retries: 10
 
   social:
-    build: &rust-build
+    image: *rust-image
+    pull_policy: build
+    build:
       context: .
       dockerfile: Dockerfile.rust
     command: frevo-social
     environment:
-      SOCIAL_ADDR: 0.0.0.0:8081
+      # Escuta HTTP apenas na interface compartilhada com o gateway.
+      SOCIAL_ADDR: social-http:8081
       DATABASE_URL: postgres://frevo:frevo@postgres:5432/frevo?sslmode=disable
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
-      GOOGLE_REDIRECT_URL: ${GOOGLE_REDIRECT_URL:-http://localhost:8080/auth/google/callback}
+      GOOGLE_REDIRECT_URL: ${GOOGLE_REDIRECT_URL:-http://localhost:8787/auth/google/callback}
       WEB_ORIGIN: http://localhost:5173
       JWT_SECRET: ${JWT_SECRET:-frevo-local-dev}
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      database: {} # saída para o Google OAuth
+      social-backend:
+        aliases: [social-http]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "frevo-healthcheck", "social-http", "8081"]
 
   room:
-    build: *rust-build
+    image: *rust-image
+    pull_policy: never
     command: frevo-room
     environment:
       ROOM_ADDR: 0.0.0.0:8082
+    networks: [room-backend]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "frevo-healthcheck", "127.0.0.1", "8082"]
 
   gateway:
-    build: *rust-build
+    image: *rust-image
+    pull_policy: never
     command: frevo-gateway
     environment:
-      GATEWAY_ADDR: 0.0.0.0:8080
-      SOCIAL_URL: http://social:8081
+      GATEWAY_ADDR: 0.0.0.0:8787
+      SOCIAL_URL: http://social-http:8081
       ROOM_URL: http://room:8082
       JWT_SECRET: ${JWT_SECRET:-frevo-local-dev}
-    depends_on: [social, room]
+    depends_on:
+      social:
+        condition: service_healthy
+      room:
+        condition: service_healthy
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8787:8787"
+    networks: [frontend, social-backend, room-backend]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "frevo-healthcheck", "127.0.0.1", "8787"]
 
   web:
     build: apps/web
     environment:
-      GATEWAY_HOST: gateway:8080
-    depends_on: [gateway]
+      GATEWAY_HOST: gateway:8787
+    depends_on:
+      gateway:
+        condition: service_healthy
     ports:
       - "127.0.0.1:5173:5173"
+    networks: [frontend]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r => process.exit(r.ok ? 0 : 1))"]
+
+networks:
+  database: {}
+  frontend: {}
+  social-backend: &private-network
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  room-backend: *private-network
 
 volumes:
   pgdata:

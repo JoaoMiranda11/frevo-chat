@@ -1,7 +1,7 @@
 .PHONY: up down db-up db-down run-social run-room run-gateway run-web test build
 
 up:
-	docker compose up --build -d
+	docker compose up --build -d --wait --wait-timeout 120
 
 down:
 	docker compose down

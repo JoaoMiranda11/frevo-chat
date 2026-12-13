@@ -25,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
         google_client_secret: std::env::var("GOOGLE_CLIENT_SECRET").unwrap_or_default(),
         google_redirect_url: env_or(
             "GOOGLE_REDIRECT_URL",
-            "http://localhost:8080/auth/google/callback",
+            "http://localhost:8787/auth/google/callback",
         ),
         jwt_secret: env_or("JWT_SECRET", "troque-este-segredo-em-producao").into_bytes(),
         cookie_secure: std::env::var("COOKIE_SECURE").ok().as_deref() == Some("true"),

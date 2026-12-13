@@ -13,10 +13,12 @@ Ele é sem fins lucrativos e também serve para praticar Kubernetes, Kafka, Argo
 
 ## Desenvolvimento local
 
-Execute `make up` e abra http://localhost:5173. O Docker Compose constrói e inicia o frontend
-React/Vite, o gateway, o social, o room e o Postgres. Para usar login Google, configure
+Com Docker Engine 28 ou mais recente e Docker Compose, execute `make up`. Quando o comando
+terminar, abra http://localhost:5173. O Docker Compose
+constrói e inicia o frontend React/Vite, o gateway, o social, o room e o Postgres, e aguarda
+até 120 segundos pela prontidão dos serviços. Para usar login Google, configure
 `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` no arquivo local `.env` e cadastre
-`http://localhost:8080/auth/google/callback` como URI de retorno. Rode `make up` novamente
+`http://localhost:8787/auth/google/callback` como URI de retorno. Rode `make up` novamente
 após alterar o código ou a configuração. Use `make down` para encerrar a stack preservando o banco.
 
 ## Branches
