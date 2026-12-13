@@ -43,6 +43,14 @@ _Avoid_: contato, seguidor
 Permissão explícita dada para alguém (mesmo não sendo amigo) entrar numa casa.
 _Avoid_: invite, link de sala
 
+**Convite de cadastro**:
+Convite emitido pelo administrador que também permite criar a conta. Uso único, com prazo.
+_Avoid_: código de acesso, signup
+
+**Administrador**:
+Quem emite convite de cadastro e link de redefinição de senha. Hoje, só o criador do projeto.
+_Avoid_: admin, moderador
+
 **Presença**:
 Indicação de que alguém está online ou dentro de uma casa no momento.
 _Avoid_: status, online/offline (como substantivo)

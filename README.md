@@ -8,6 +8,7 @@ na casa deles. Espaços públicos podem existir, mas não são o foco agora.
 O coração do projeto é um layout minimalista e amigável, um motor leve e performático e uma proposta simples.
 Ele é sem fins lucrativos e também serve para praticar Kubernetes, Kafka, ArgoCD e Terraform.
 
+- O que entra agora: [docs/spec-mvp.md](docs/spec-mvp.md)
 - Vocabulário do domínio: [GLOSSARY.md](GLOSSARY.md)
 - Decisões de arquitetura: [docs/adr/](docs/adr/)
 

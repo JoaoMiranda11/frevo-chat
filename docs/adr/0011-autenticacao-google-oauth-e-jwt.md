@@ -4,6 +4,8 @@ status: accepted
 
 # Autenticação com Google OAuth e JWT
 
+> A [0016](0016-login-com-senha-e-cadastro-por-convite.md) acrescenta login com senha e fecha o cadastro por convite.
+
 A entrada no `frevo-chat` é feita exclusivamente via **Google OAuth**, no serviço `social`, desde a fatia 1a.
 Na `main` isso é Rust ([0012](0012-backend-em-rust-na-main.md)); na branch `manual`, Go. Não há senha própria
 nem vinculação de múltiplos provedores.
